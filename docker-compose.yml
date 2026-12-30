@@ -9,7 +9,7 @@ services:
       - MAX_UPLOAD_MB=2048
       - TZ=Asia/Shanghai
       # 可选：反代部署（1Panel/OpenResty/Nginx）且 8010 不对公网直开时，加一行 - TRUST_PROXY=1
-      # 可选：ntfy 提醒加一行 - NTFY_URL=https://你的ntfy服务器/主题名
+      # ntfy 提醒在成长册后台「我的 → 🔔 ntfy 提醒」里填，不用改这里
       # 可选：内置自动加密备份见 README「备份与恢复」；已有自己的备份方案（如 docker-backup）不用开
     extra_hosts:
       - "host.docker.internal:host-gateway"   # 容器内访问宿主机上的 AI 服务时用 http://host.docker.internal:端口
@@ -27,7 +27,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"   # 仅本机可访问，方便在服务器上 curl 测试
     environment:
-      # 必填：换成一串随机字符，成长册里「自建接口的密钥」填同一串。没改/留空服务会拒绝启动。
-      - FACE_KEY=${FACE_KEY:?请先设置 FACE_KEY 环境变量（一串随机字符）}
+      # 必填：换成一串随机字符，成长册「AI 助手设置」里「自建接口的密钥」填同一串。
+      # 没改的话只有人脸服务拒绝启动，成长册本身照常能用。
+      - FACE_KEY=请换成一串随机字符
       - THRESHOLD=0.38                # 认不出就调低（如 0.32），认错就调高（如 0.45）
       - TZ=Asia/Shanghai

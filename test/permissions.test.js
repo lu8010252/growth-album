@@ -203,6 +203,23 @@ test('ntfy 提醒：生日 + 那年今日推送一次，不重复推', async () 
   assert.strictEqual((await req('mom', '/api/notify')).status, 403, '提醒状态只有管理员能看');
 });
 
+test('ntfy 提醒可在后台设置：改地址/关闭/格式校验', async () => {
+  assert.strictEqual((await json('admin', '/api/notify/config', { url: '不是地址' }, 'PUT')).status, 400);
+  assert.strictEqual((await json('admin', '/api/notify/config', { url: 'https://ntfy.example.com' }, 'PUT')).status, 400, '没主题名不行');
+  assert.strictEqual((await json('mom', '/api/notify/config', { url: '' }, 'PUT')).status, 403, '只有管理员能改');
+  let r = await json('admin', '/api/notify/config', { url: '', hour: 8 }, 'PUT');
+  assert.strictEqual(r.status, 200);
+  let st = await (await req('admin', '/api/notify')).json();
+  assert.strictEqual(st.configured, false, '地址留空＝关闭（后台设置优先于环境变量）');
+  assert.strictEqual(st.hour, 8);
+  const url = `http://127.0.0.1:${ntfyServer.address().port}/growth-album`;
+  r = await json('admin', '/api/notify/config', { url, hour: 9 }, 'PUT');
+  assert.strictEqual(r.status, 200);
+  st = await (await req('admin', '/api/notify')).json();
+  assert.strictEqual(st.configured, true);
+  assert.strictEqual(st.url, url);
+});
+
 test('数据格式版本：meta.json 记录版本，降级打开拒绝启动', async () => {
   const meta = JSON.parse(fs.readFileSync(path.join(dataDir, 'meta.json'), 'utf8'));
   assert.strictEqual(meta.version, 1);

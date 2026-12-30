@@ -1235,25 +1235,37 @@ app.post('/api/ai/review', needWrite, aiGuard, async (req, res) => {
 });
 
 /* ---------- ntfy 提醒（可选） ----------
-   设 NTFY_URL=https://你的ntfy服务器/主题名 后，每天 NTFY_HOUR 点（默认 9 点）检查一次并推送：
-   今天谁生日、今天开启的时间胶囊、那年今日（往年同一天的成长记录）。
-   只推成长记录的标题，不推日记（私密）和未开启的胶囊内容。
-   需要鉴权的 ntfy 再设 NTFY_TOKEN；SITE_URL 设了会附在推送里方便点开。 */
-const NTFY_URL = (process.env.NTFY_URL || '').replace(/\/+$/, '');
-const NTFY_TOKEN = process.env.NTFY_TOKEN || '';
-const NTFY_HOUR = Math.min(23, Math.max(0, +process.env.NTFY_HOUR || 9));
-const SITE_URL = (process.env.SITE_URL || '').replace(/\/+$/, '');
+   管理员在「我的 → 🔔 ntfy 提醒」里填地址即可（存 data/notify-config.json），
+   也可以用环境变量 NTFY_URL / NTFY_TOKEN / NTFY_HOUR / SITE_URL 预置（后台填的优先）。
+   每天到点（默认 9 点）检查一次并推送：今天谁生日、今天开启的时间胶囊、
+   那年今日（往年同一天的成长记录）。只推成长记录的标题，不推日记和未开启的胶囊内容。 */
 const F_NOTIFY = path.join(DATA, 'notify.json');
+const F_NOTIFY_CFG = path.join(DATA, 'notify-config.json');
 let notifyState = readJSON(F_NOTIFY, { sent: {} });
-const notifyConfigured = () => /^https?:\/\//.test(NTFY_URL);
+let notifyCfg = readJSON(F_NOTIFY_CFG, {});
+const saveNotifyCfg = () => { writeJSON(F_NOTIFY_CFG, notifyCfg); try { fs.chmodSync(F_NOTIFY_CFG, 0o600); } catch {} };
+// 后台存过配置就以它为准（地址留空＝关闭，哪怕环境变量里预置了）；没存过才用环境变量
+const notifyEff = () => ('url' in notifyCfg ? {
+  url: String(notifyCfg.url || '').replace(/\/+$/, ''),
+  token: notifyCfg.token || '',
+  hour: Math.min(23, Math.max(0, +notifyCfg.hour || 0)),
+  siteUrl: String(notifyCfg.siteUrl || '').replace(/\/+$/, ''),
+} : {
+  url: String(process.env.NTFY_URL || '').replace(/\/+$/, ''),
+  token: process.env.NTFY_TOKEN || '',
+  hour: Math.min(23, Math.max(0, +process.env.NTFY_HOUR || 9)),
+  siteUrl: String(process.env.SITE_URL || '').replace(/\/+$/, ''),
+});
+const notifyConfigured = () => /^https?:\/\//.test(notifyEff().url);
 async function sendNtfy(title, message, tags) {
-  const u = new URL(NTFY_URL);
+  const cfg = notifyEff();
+  const u = new URL(cfg.url);
   const topic = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
   if (!topic) throw new Error('NTFY_URL 要带主题名，如 https://ntfy.example.com/growth-album');
   const r = await fetch(u.origin, {
     method: 'POST', signal: AbortSignal.timeout(15e3),
-    headers: { 'Content-Type': 'application/json', ...(NTFY_TOKEN ? { Authorization: 'Bearer ' + NTFY_TOKEN } : {}) },
-    body: JSON.stringify({ topic, title, message, tags: tags || [], ...(SITE_URL ? { click: SITE_URL } : {}) }),
+    headers: { 'Content-Type': 'application/json', ...(cfg.token ? { Authorization: 'Bearer ' + cfg.token } : {}) },
+    body: JSON.stringify({ topic, title, message, tags: tags || [], ...(cfg.siteUrl ? { click: cfg.siteUrl } : {}) }),
   });
   if (!r.ok) throw new Error('ntfy 返回 ' + r.status);
 }
@@ -1281,7 +1293,7 @@ function collectReminders(today) {
 async function checkNotify(force) {
   if (!notifyConfigured()) return { configured: false, sent: 0 };
   const today = localDay();
-  if (!force && new Date().getHours() < NTFY_HOUR) return { configured: true, sent: 0, waiting: true };
+  if (!force && new Date().getHours() < notifyEff().hour) return { configured: true, sent: 0, waiting: true };
   const fresh = collectReminders(today).filter((i) => notifyState.sent[i.key] !== today);
   if (!fresh.length) return { configured: true, sent: 0 };
   await sendNtfy(settings.title + ' · 今日提醒', fresh.map((i) => i.line).join('\n'), ['tada']);
@@ -1291,16 +1303,28 @@ async function checkNotify(force) {
   console.log(`[提醒] 已推送 ${fresh.length} 条`);
   return { configured: true, sent: fresh.length };
 }
-if (notifyConfigured()) {
-  setTimeout(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 60e3).unref();
-  setInterval(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 3600e3).unref();
-}
+setTimeout(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 60e3).unref();
+setInterval(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 3600e3).unref();
 app.get('/api/notify', needAdmin, (req, res) => {
-  let host = ''; try { host = new URL(NTFY_URL).host; } catch {}
-  res.json({ configured: notifyConfigured(), host, hour: NTFY_HOUR, today: collectReminders(localDay()).length });
+  const cfg = notifyEff();
+  let host = ''; try { host = new URL(cfg.url).host; } catch {}
+  res.json({ configured: notifyConfigured(), host, hour: cfg.hour, today: collectReminders(localDay()).length, url: cfg.url, siteUrl: cfg.siteUrl, hasToken: !!cfg.token });
+});
+app.put('/api/notify/config', needAdmin, (req, res) => {
+  const url = str(req.body.url, 300).replace(/\/+$/, '');
+  if (url && !/^https?:\/\//i.test(url)) return res.status(400).json({ error: '地址要以 http:// 或 https:// 开头，并带主题名，如 https://ntfy.example.com/growth-album' });
+  if (url) { try { if (!new URL(url).pathname.replace(/^\/+/, '')) return res.status(400).json({ error: '地址要带主题名，如 https://ntfy.example.com/growth-album' }); } catch { return res.status(400).json({ error: '地址格式不对' }); } }
+  const siteUrl = str(req.body.siteUrl, 300).replace(/\/+$/, '');
+  if (siteUrl && !/^https?:\/\//i.test(siteUrl)) return res.status(400).json({ error: '成长册地址要以 http:// 或 https:// 开头' });
+  const hour = Math.round(+req.body.hour);
+  notifyCfg = { url, siteUrl, hour: hour >= 0 && hour <= 23 ? hour : 9, token: notifyCfg.token || '' };
+  if (str(req.body.token, 500)) notifyCfg.token = str(req.body.token, 500);
+  if (req.body.clearToken) notifyCfg.token = '';
+  saveNotifyCfg();
+  res.json({ ok: true, configured: notifyConfigured() });
 });
 app.post('/api/notify/test', needAdmin, async (req, res) => {
-  if (!notifyConfigured()) return res.status(400).json({ error: '未配置提醒：请在 docker-compose 里设置 NTFY_URL（见 README）' });
+  if (!notifyConfigured()) return res.status(400).json({ error: '还没填 ntfy 地址，点「设置」填上再测试' });
   try { await sendNtfy(settings.title + ' · 测试', '提醒通道通了 🎉 以后生日、胶囊开启、那年今日会推到这里。', ['white_check_mark']); res.json({ ok: true }); }
   catch (e) { res.status(502).json({ error: '推送失败：' + e.message }); }
 });

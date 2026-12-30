@@ -926,15 +926,15 @@ async function viewMe() {
   <div class="panel"><h3>📦 导出</h3><p class="note">打包成 zip：里面有原图原视频、每条记录的文字，用浏览器打开 index.html 就能离线翻看。长大后转给她们就用这个。</p><div class="row">${exportBtns}</div></div>
   <div class="panel"><h3>🗑 回收站</h3><p class="note">删除的记录先在这里放 30 天，过期自动彻底删除。</p>
     ${trash.length ? trash.map((e) => `<div class="item"><div><b>${esc(e.title || '(无标题)')}</b><small>${e.date || ''} · ${e.media} 个文件 · ${esc(e.deletedByName)} 删除 · ${new Date(e.purgeAt).toLocaleDateString('zh-CN')} 彻底删除</small></div><div class="row"><button class="btn ghost sm" data-tr="${esc(e.name)}">恢复</button><button class="btn danger sm" data-td="${esc(e.name)}">彻底删除</button></div></div>`).join('') : '<p class="note">回收站是空的。</p>'}</div>
-  ${admin && backup ? `<div class="panel"><h3>💾 自动加密备份</h3>
+  ${admin && backup && backup.configured ? `<div class="panel"><h3>💾 自动加密备份</h3>
     <p class="note">${backup.configured
       ? `已启用：每天自动加密备份整个数据目录，保留最近 ${backup.keep} 份。${backup.last ? `最近一次：${new Date(backup.last.at).toLocaleString('zh-CN')}（${sizeText(backup.last.size)}），共 ${backup.count} 份。` : '还没有备份，启动后约 30 秒会自动做第一份。'}${backup.running ? '⏳ 正在备份…' : ''}${backup.lastError ? '<br>⚠️ 上次失败：' + esc(backup.lastError) : ''}`
       : '未启用。在 docker-compose 里设置 BACKUP_DIR（备份存到哪，请挂另一块盘或同步到 OpenList 等异地）和 BACKUP_PASSWORD（加密密码，自己记好，忘了就解不开），重启后每天自动加密备份。'}</p>
     ${backup.configured ? '<div class="row"><button class="btn ghost sm" id="bkgo">立即备份一次</button></div>' : ''}</div>` : ''}
-  ${admin && notify ? `<div class="panel"><h3>🔔 ntfy 提醒</h3>
-    <p class="note">${notify.configured
+  ${admin && notify ? `<div class="panel"><div class="row sp"><h3 style="margin:0">🔔 ntfy 提醒</h3><button class="btn ghost sm" id="ntc">设置</button></div>
+    <p class="note" style="margin-top:8px">${notify.configured
       ? `已启用：每天 ${notify.hour} 点后检查一次，生日、时间胶囊开启、那年今日会推到 ${esc(notify.host)}。今天有 ${notify.today} 条提醒。只推成长记录的标题，不推日记。`
-      : '未启用。在 docker-compose 里设置 NTFY_URL（如 https://你的ntfy服务器/growth-album），重启后每天推送生日、胶囊开启和那年今日。'}</p>
+      : '未启用。点「设置」填你的 ntfy 地址（带主题名），每天推送生日、胶囊开启和那年今日。'}</p>
     ${notify.configured ? '<div class="row"><button class="btn ghost sm" id="ntgo">发一条测试推送</button></div>' : ''}</div>` : ''}
   ${S.ai && ['admin', 'member'].includes(S.me.role) ? '<div class="panel"><h3>✨ 成长回顾</h3><p class="note">让 AI 把选定孩子、某段时间的成长记录整理成一篇回顾，只用「成长记录」，不会用到任何日记。</p><div class="row"><button class="btn ghost sm" id="rv">生成成长回顾</button></div></div>' : ''}
   <div class="panel"><h3>🖼 导出照片和视频</h3><p class="note">自己勾选想要的照片和视频，导出成 zip 交给设计师。文件是上传时的<b>原文件</b>，文件名按日期命名，例如 <code>2025-06-01_六一儿童节_01.jpg</code>，按文件名排序就是时间顺序；zip 里另附一份「素材清单.csv」（文件名、类型、日期、年龄、标题）。只包含「成长记录」里的照片和视频，不含日记、时间胶囊和语音。视频是原片，可能比较大，下载要等一会儿。</p><div class="row"><button class="btn ghost sm" id="px">选择并导出</button></div></div>
@@ -1051,6 +1051,20 @@ async function viewMe() {
   $('#view').querySelectorAll('[data-td]').forEach((b) => (b.onclick = async () => { if (confirmBox('彻底删除这一条？照片和视频一起删，这次真的找不回来了。')) { await api('/api/trash/' + encodeURIComponent(b.dataset.td), { method: 'DELETE' }); toast('已彻底删除'); await refresh(); } }));
   if ($('#bkgo')) $('#bkgo').onclick = async () => { try { await api('/api/backup', { method: 'POST' }); toast('备份已开始，稍后刷新本页看结果'); } catch (e) { toast(e.message); } };
   if ($('#ntgo')) $('#ntgo').onclick = async () => { try { await api('/api/notify/test', { method: 'POST' }); toast('测试推送已发送，去 ntfy 看看'); } catch (e) { toast(e.message); } };
+  if ($('#ntc')) $('#ntc').onclick = async () => {
+    const c = await api('/api/notify');
+    formDialog('ntfy 提醒设置', [
+      { name: 'url', label: 'ntfy 地址（带主题名，留空＝关闭提醒）', value: c.url, placeholder: 'https://你的ntfy服务器/growth-album' },
+      { name: 'token', label: '访问令牌（ntfy 开了权限控制才填）', type: 'password', placeholder: c.hasToken ? '已保存，不改就留空' : '可留空' },
+      { name: 'hour', label: '每天几点后推送（0~23）', inputmode: 'numeric', value: c.hour },
+      { name: 'siteUrl', label: '成长册地址（推送里带链接，可留空）', value: c.siteUrl, placeholder: 'https://album.example.com' },
+    ], async (v) => {
+      await api('/api/notify/config', { method: 'PUT', json: v });
+      if (v.url) { try { await api('/api/notify/test', { method: 'POST' }); toast('已保存，测试推送已发送，去 ntfy 看看'); } catch (e) { await refresh(); throw new Error('已保存，但测试推送失败：' + e.message); } }
+      else toast('提醒已关闭');
+      await refresh();
+    }, '保存并测试', '每天到点推送生日、时间胶囊开启、那年今日，只推成长记录的标题，不推日记。');
+  };
   $('#lo').onclick = async () => { await api('/api/logout', { method: 'POST' }); S.me = null; location.hash = '#/login'; route(); };
   if (!admin) return;
   const kf = (k = {}) => [{ name: 'name', label: '名字', value: k.name }, { name: 'birthday', label: '生日（用来显示几岁几个月）', type: 'date', value: k.birthday }, { name: 'emoji', label: '头像表情（一个 emoji）', value: k.emoji || '🌸' }];
