@@ -12,5 +12,8 @@ ARG FACE_MODEL=buffalo_s
 ENV FACE_MODEL=${FACE_MODEL} FACE_MODEL_DIR=/models
 RUN python -c "from insightface.app import FaceAnalysis; FaceAnalysis(name='${FACE_MODEL}', root='/models', providers=['CPUExecutionProvider']).prepare(ctx_id=-1)"
 COPY app.py .
+RUN useradd -m face && chown -R face:face /srv /models
+USER face
+ENV HOME=/home/face
 EXPOSE 8000
 CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "1", "--threads", "2", "-t", "120", "app:app"]

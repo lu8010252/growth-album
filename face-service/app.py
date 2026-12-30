@@ -9,6 +9,8 @@
 """
 import base64
 import hashlib
+import hmac
+import sys
 import os
 import threading
 from collections import OrderedDict
@@ -23,6 +25,8 @@ ROOT = os.environ.get("FACE_MODEL_DIR", "/models")
 THRESHOLD = float(os.environ.get("THRESHOLD", "0.38"))     # 余弦相似度阈值：调低＝更容易认出（也更容易认错）
 MIN_FACE = int(os.environ.get("MIN_FACE", "40"))           # 小于这个宽度（像素）的脸不识别
 KEY = os.environ.get("FACE_KEY", "")
+if not KEY or KEY == "换成一串随机字符":
+    sys.exit("FACE_KEY 未设置或还是占位符：请在 docker-compose 里换成一串随机字符，成长册里填同一串。")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
@@ -67,7 +71,7 @@ def health():
 
 @app.post("/identify")
 def identify():
-    if KEY and request.headers.get("Authorization", "") != "Bearer " + KEY:
+    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + KEY):
         return jsonify(error="unauthorized"), 401
     d = request.get_json(silent=True) or {}
     cands, warnings = [], []

@@ -14,15 +14,37 @@ const PORT = +process.env.PORT || 3000;
 const DATA = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const MAX_UPLOAD = (+process.env.MAX_UPLOAD_MB || 2048) * 1024 * 1024;
 const POSTS_DIR = path.join(DATA, 'posts');
+const TRASH_DIR = path.join(DATA, 'trash');
+const TRASH_DAYS = 30;
 fs.mkdirSync(POSTS_DIR, { recursive: true });
+fs.mkdirSync(TRASH_DIR, { recursive: true });
 
 /* ---------- 小工具 ---------- */
 const rand = (n = 6) => crypto.randomBytes(n).toString('hex');
-function readJSON(f, def) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return def; } }
+/* 读 JSON：文件不存在才用默认值（首次启动）。
+   文件存在但损坏时绝不静默回退——users.json 回退成 [] 会重新开放「创建管理员」，
+   等于谁打开页面谁接管。先试 .bak（上一次成功写入前的副本），恢复成功会大声记日志；
+   .bak 也坏就抛错拒绝启动，宁可起不来也不能裸奔。 */
+function readJSON(f, def) {
+  let raw;
+  try { raw = fs.readFileSync(f, 'utf8'); }
+  catch (e) { if (e.code === 'ENOENT') return def; throw e; }
+  try { return JSON.parse(raw); } catch {}
+  try {
+    const bak = JSON.parse(fs.readFileSync(f + '.bak', 'utf8'));
+    console.error(`[警告] ${f} 已损坏，已从 ${f}.bak 恢复（可能丢失最近一次修改）。损坏文件保留原样，请检查磁盘。`);
+    try { fs.copyFileSync(f, f + '.corrupt-' + Date.now()); fs.copyFileSync(f + '.bak', f); } catch {}
+    return bak;
+  } catch {}
+  throw new Error(`数据文件损坏且无可用备份，拒绝启动：${f}（可从加密备份恢复，见 README「备份与恢复」）`);
+}
 function writeJSON(f, obj) {
   const t = f + '.' + process.pid + '.tmp';
-  fs.writeFileSync(t, JSON.stringify(obj, null, 2));
+  const fd = fs.openSync(t, 'w');
+  try { fs.writeFileSync(fd, JSON.stringify(obj, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { if (fs.existsSync(f)) fs.copyFileSync(f, f + '.bak'); } catch {}
   fs.renameSync(t, f);
+  try { if (!fs.existsSync(f + '.bak')) fs.copyFileSync(f, f + '.bak'); } catch {}   // 首次写入也留一份 .bak
 }
 const F_USERS = path.join(DATA, 'users.json');
 const F_KIDS = path.join(DATA, 'kids.json');
@@ -33,7 +55,7 @@ const F_AI = path.join(DATA, 'ai.json');
 const F_GROWTH = path.join(DATA, 'growth.json');
 const F_QA = path.join(DATA, 'qa.json');
 let aiCfg = readJSON(F_AI, { baseUrl: '', apiKey: '', model: '' });
-const saveAi = () => fs.writeFileSync(F_AI, JSON.stringify(aiCfg, null, 2), { mode: 0o600 });
+const saveAi = () => { writeJSON(F_AI, aiCfg); try { fs.chmodSync(F_AI, 0o600); } catch {} };
 const aiReady = () => !!(aiCfg.baseUrl && aiCfg.apiKey && aiCfg.model);
 
 let users = readJSON(F_USERS, []);
@@ -70,7 +92,8 @@ function checkPw(pw, h) {
 }
 const sign = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('base64url');
 function safeEq(a, b) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); }
-function makeToken(u) { const b = `${u.id}.${Date.now() + 180 * 864e5}.${u.sv || 0}`; return b + '.' + sign(b); }
+const sessionDays = (u) => (u.role === 'admin' ? 30 : 90);   // 管理员会话短一些
+function makeToken(u) { const b = `${u.id}.${Date.now() + sessionDays(u) * 864e5}.${u.sv || 0}`; return b + '.' + sign(b); }
 function parseCookies(req) {
   const o = {};
   (req.headers.cookie || '').split(';').forEach((p) => { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
@@ -85,7 +108,7 @@ function readUser(req) {
   return u && (u.sv || 0) === +sv ? u : null;
 }
 function setCookie(req, res, u) {
-  res.setHeader('Set-Cookie', `sid=${makeToken(u)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=15552000${req.secure ? '; Secure' : ''}`);
+  res.setHeader('Set-Cookie', `sid=${makeToken(u)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionDays(u) * 86400}${req.secure ? '; Secure' : ''}`);
 }
 const pubUser = (u) => ({ id: u.id, name: u.name, username: u.username, role: u.role, kidId: u.kidId || null });
 
@@ -95,9 +118,12 @@ function noteFail(ip) { const f = fails.get(ip); if (!f || Date.now() - f.t > 15
 
 /* ---------- 帖子存储（内存索引 + 每帖一个 json） ---------- */
 const posts = new Map();
+const corruptPosts = [];   // post.json 损坏且 .bak 也救不回的帖子 id：不静默消失，日志 + /api/stats 都会报
 for (const id of fs.readdirSync(POSTS_DIR)) {
-  const p = readJSON(path.join(POSTS_DIR, id, 'post.json'), null);
-  if (p) posts.set(p.id, p);
+  try {
+    const p = readJSON(path.join(POSTS_DIR, id, 'post.json'), null);
+    if (p) posts.set(p.id, p);
+  } catch (e) { corruptPosts.push(id); console.error(`[警告] 帖子 ${id} 的 post.json 损坏，已跳过（文件未动，可从备份恢复）：${e.message}`); }
 }
 const postDir = (id) => path.join(POSTS_DIR, id);
 const savePost = (p) => { fs.mkdirSync(postDir(p.id), { recursive: true }); writeJSON(path.join(postDir(p.id), 'post.json'), p); };
@@ -119,12 +145,14 @@ const canEdit = (u, p) => (p.authorId === u.id && !isLocked(p)) || (u.role === '
 const canDelete = (u, p) => p.authorId === u.id || canEdit(u, p) || (u.role === 'admin' && p.visibility === 'family');
 const userName = (id) => (users.find((x) => x.id === id) || {}).name || '已删除用户';
 
-function mediaOut(pid, m) {
+function mediaOut(pid, m, withShare) {
   const u = (f) => (f ? `/media/${pid}/${f}` : null);
-  return {
+  const o = {
     id: m.id, kind: m.kind, name: m.name, size: m.size, status: m.status || 'ready',
     url: u(m.file), thumb: u(m.thumb), view: u(m.view), poster: u(m.poster), web: m.status === 'ready' ? u(m.web) : null,
   };
+  if (withShare && m.share) o.share = { exp: m.share.exp || null, original: !!m.share.original };
+  return o;
 }
 const kidById = (id) => kids.find((k) => k.id === id);
 const memberById = (id) => members.find((m) => m.id === id);
@@ -156,7 +184,7 @@ function toClient(p, u) {
   if (isLocked(p)) return { ...base, locked: true, title: '', body: '', media: [], comments: [], likeCount: 0, liked: false };
   return {
     ...base, title: p.title, body: p.body,
-    media: p.media.map((m) => mediaOut(p.id, m)),
+    media: p.media.map((m) => mediaOut(p.id, m, canEdit(u, p))),
     comments: p.comments.filter((c) => canSeeComment(u, c)).map((c) => ({
       id: c.id, text: c.text, at: c.at, parentId: c.parentId || null, replyToName: c.replyToName || '',
       name: c.nick || userName(c.userId), account: userName(c.userId), mine: c.userId === u.id,
@@ -245,7 +273,9 @@ const wrapUpload = (isNew) => (req, res, next) => upload.array('files', 40)(req,
 
 /* ---------- 应用 ---------- */
 const app = express();
-app.set('trust proxy', true);
+/* 默认不信任 X-Forwarded-For：8010 直连公网时无条件信任等于让任何人伪造 IP 绕过登录限速。
+   只有确实在反向代理（1Panel/OpenResty/Nginx）后面、且 8010 不对公网直开时，才设 TRUST_PROXY=1。 */
+if (/^(1|true|yes)$/i.test(process.env.TRUST_PROXY || '')) app.set('trust proxy', true);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -266,20 +296,22 @@ app.get('/api/init', (req, res) => {
   const me = readUser(req);
   res.json({ needSetup: users.length === 0, me: me && pubUser(me), kids: me ? kids.map(kidOut) : [], members: me ? members.map(memberOut) : [], settings: { title: settings.title, cats: me ? customCats() : [] }, ai: !!me && aiReady(), who: !!me && (aiReady() || !!aiCfg.faceUrl), qaQuestions: me ? qaQuestions() : [] });
 });
+const pwMin = (role) => (role === 'admin' ? 12 : 6);
 app.post('/api/setup', (req, res) => {
   if (users.length) return res.status(403).json({ error: '已经初始化过了' });
   const { name, username, password } = req.body || {};
-  if (!str(name, 30) || !str(username, 30) || String(password || '').length < 6) return res.status(400).json({ error: '请填写名字、用户名，密码至少 6 位' });
+  if (!str(name, 30) || !str(username, 30) || String(password || '').length < pwMin('admin')) return res.status(400).json({ error: '请填写名字、用户名，管理员密码至少 12 位' });
   const u = { id: 'u_' + rand(4), name: str(name, 30), username: str(username, 30).toLowerCase(), pw: hashPw(password), role: 'admin', sv: 0 };
   users.push(u); saveUsers(); setCookie(req, res, u); res.json({ ok: true });
 });
 app.post('/api/login', (req, res) => {
-  const ip = req.ip;
-  if (tooMany(ip)) return res.status(429).json({ error: '尝试次数太多，请 15 分钟后再试' });
   const { username, password } = req.body || {};
-  const u = users.find((x) => x.username === str(username, 30).toLowerCase());
-  if (!u || !checkPw(String(password || ''), u.pw)) { noteFail(ip); return res.status(401).json({ error: '用户名或密码不对' }); }
-  fails.delete(ip); setCookie(req, res, u); res.json({ ok: true });
+  const un = str(username, 30).toLowerCase();
+  const keys = [req.ip, req.ip + '|' + un];
+  if (keys.some(tooMany)) return res.status(429).json({ error: '尝试次数太多，请 15 分钟后再试' });
+  const u = users.find((x) => x.username === un);
+  if (!u || !checkPw(String(password || ''), u.pw)) { keys.forEach(noteFail); return res.status(401).json({ error: '用户名或密码不对' }); }
+  keys.forEach((k) => fails.delete(k)); setCookie(req, res, u); res.json({ ok: true });
 });
 app.post('/api/logout', (req, res) => { res.setHeader('Set-Cookie', 'sid=; Path=/; Max-Age=0'); res.json({ ok: true }); });
 
@@ -291,7 +323,7 @@ app.put('/api/me', needLogin, (req, res) => {
 app.post('/api/me/password', needLogin, (req, res) => {
   const { old, pw } = req.body || {};
   if (!checkPw(String(old || ''), req.user.pw)) return res.status(400).json({ error: '旧密码不对' });
-  if (String(pw || '').length < 6) return res.status(400).json({ error: '新密码至少 6 位' });
+  if (String(pw || '').length < pwMin(req.user.role)) return res.status(400).json({ error: `新密码至少 ${pwMin(req.user.role)} 位` });
   req.user.pw = hashPw(pw); req.user.sv = (req.user.sv || 0) + 1; saveUsers(); setCookie(req, res, req.user); res.json({ ok: true });
 });
 
@@ -383,7 +415,7 @@ function userFields(b) {
 }
 app.post('/api/users', needAdmin, (req, res) => {
   const f = userFields(req.body), un = str(req.body.username, 30).toLowerCase();
-  if (!f.name || !un || String(req.body.password || '').length < 6) return res.status(400).json({ error: '请填写名字、用户名，密码至少 6 位' });
+  if (!f.name || !un || String(req.body.password || '').length < pwMin(f.role)) return res.status(400).json({ error: `请填写名字、用户名，密码至少 ${pwMin(f.role)} 位${f.role === 'admin' ? '（管理员）' : ''}` });
   if (users.some((x) => x.username === un)) return res.status(400).json({ error: '用户名已被占用' });
   const u = { id: 'u_' + rand(4), username: un, pw: hashPw(req.body.password), sv: 0, ...f };
   users.push(u); saveUsers(); res.json(pubUser(u));
@@ -394,7 +426,7 @@ app.put('/api/users/:id', needAdmin, (req, res) => {
   if (u.role === 'admin' && f.role !== 'admin' && users.filter((x) => x.role === 'admin').length < 2) return res.status(400).json({ error: '至少要保留一个管理员' });
   Object.assign(u, f);
   if (req.body.password) {
-    if (String(req.body.password).length < 6) return res.status(400).json({ error: '密码至少 6 位' });
+    if (String(req.body.password).length < pwMin(f.role)) return res.status(400).json({ error: `密码至少 ${pwMin(f.role)} 位${f.role === 'admin' ? '（管理员）' : ''}` });
     u.pw = hashPw(req.body.password); u.sv = (u.sv || 0) + 1;
   }
   saveUsers(); res.json(pubUser(u));
@@ -562,10 +594,61 @@ app.post('/api/posts/:id/media', needLogin, (req, res, next) => {
     req.post.updatedAt = new Date().toISOString(); savePost(req.post); res.json(toClient(req.post, req.user));
   } catch (e) { console.error(e); res.status(500).json({ error: '保存失败：' + e.message }); }
 });
+/* 删除先进回收站（data/trash/），30 天内可恢复，过期自动彻底删除。
+   进回收站时撤销所有分享链接：恢复后旧链接也不会复活。 */
+function trashPost(p, by) {
+  for (const m of p.media) delete m.share;
+  savePost(p);
+  const name = `${p.id}__${Date.now()}`;
+  fs.renameSync(postDir(p.id), path.join(TRASH_DIR, name));
+  writeJSON(path.join(TRASH_DIR, name, 'trash.json'), { id: p.id, deletedAt: Date.now(), deletedBy: by, title: p.title || '', type: p.type, date: p.date, authorId: p.authorId, media: p.media.length });
+  posts.delete(p.id);
+  return name;
+}
+function trashEntries() {
+  const out = [];
+  for (const name of fs.readdirSync(TRASH_DIR)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(TRASH_DIR, name, 'trash.json'), 'utf8'));
+      out.push({ name, ...meta, purgeAt: meta.deletedAt + TRASH_DAYS * 864e5 });
+    } catch {}
+  }
+  return out.sort((a, b) => b.deletedAt - a.deletedAt);
+}
+function purgeTrash() {
+  for (const e of trashEntries()) if (Date.now() > e.purgeAt) fsp.rm(path.join(TRASH_DIR, e.name), { recursive: true, force: true }).catch(() => {});
+}
+purgeTrash(); setInterval(purgeTrash, 6 * 3600e3).unref();
 app.delete('/api/posts/:id', needLogin, (req, res) => {
   const p = getPost(req, res); if (!p) return;
   if (!canDelete(req.user, p)) return res.status(403).json({ error: '没有权限删除' });
-  posts.delete(p.id); fsp.rm(postDir(p.id), { recursive: true, force: true }).catch(() => {}); res.json({ ok: true });
+  try { trashPost(p, req.user.id); } catch (e) { console.error(e); return res.status(500).json({ error: '删除失败：' + e.message }); }
+  res.json({ ok: true, trashDays: TRASH_DAYS });
+});
+const trashVisible = (u, e) => u.role === 'admin' || e.deletedBy === u.id || e.authorId === u.id;
+app.get('/api/trash', needLogin, (req, res) => {
+  res.json(trashEntries().filter((e) => trashVisible(req.user, e))
+    .map((e) => ({ name: e.name, title: e.title, type: e.type, date: e.date, media: e.media, deletedAt: e.deletedAt, purgeAt: e.purgeAt, deletedByName: userName(e.deletedBy) })));
+});
+app.post('/api/trash/:name/restore', needLogin, (req, res) => {
+  const e = trashEntries().find((x) => x.name === req.params.name);
+  if (!e || !trashVisible(req.user, e)) return res.status(404).json({ error: '回收站里没有这一条' });
+  if (posts.has(e.id) || fs.existsSync(postDir(e.id))) return res.status(409).json({ error: '原位置已有同 id 记录，无法恢复' });
+  try {
+    fs.renameSync(path.join(TRASH_DIR, e.name), postDir(e.id));
+    fsp.rm(path.join(postDir(e.id), 'trash.json'), { force: true }).catch(() => {});
+    const p = readJSON(path.join(postDir(e.id), 'post.json'), null);
+    if (!p) throw new Error('post.json 读取失败');
+    posts.set(p.id, p);
+    for (const m of p.media) if (m.kind !== 'image' && m.status === 'processing') enqueue(p.id, m.id);
+    res.json({ ok: true, id: p.id });
+  } catch (err) { console.error(err); res.status(500).json({ error: '恢复失败：' + err.message }); }
+});
+app.delete('/api/trash/:name', needLogin, (req, res) => {
+  const e = trashEntries().find((x) => x.name === req.params.name);
+  if (!e || !trashVisible(req.user, e)) return res.status(404).json({ error: '回收站里没有这一条' });
+  fsp.rm(path.join(TRASH_DIR, e.name), { recursive: true, force: true }).catch(() => {});
+  res.json({ ok: true });
 });
 app.post('/api/posts/:id/like', needLogin, (req, res) => {
   const p = getPost(req, res); if (!p) return;
@@ -573,13 +656,21 @@ app.post('/api/posts/:id/like', needLogin, (req, res) => {
   savePost(p); res.json({ liked: i < 0, likeCount: p.likes.length });
 });
 /* 分享单张照片/视频：生成免登录公开链接 /s/<token>。只能分享「成长记录」里的媒体（日记、时间胶囊不可分享）。
-   token 存在 media.share 上，帖子/媒体删除后自然失效（查不到就 404）。 */
+   默认 7 天过期、默认发浏览版（图片 1800px / 视频 720p，均已去掉 EXIF 定位等元数据）；
+   勾选「原文件」才发原图原片（含拍摄地点等 EXIF）。每次生成都是新链接，旧链接立即失效。
+   token 存在 media.share 上，帖子/媒体删除或进回收站后自然失效（查不到就 404）。 */
 const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/* 旧版本分享链接没有过期时间：升级后统一给 7 天宽限并改为浏览版，之后按新规则过期。 */
+for (const p of posts.values()) {
+  let dirty = false;
+  for (const m of p.media) if (m.share && !m.share.exp) { m.share.exp = Date.now() + 7 * 864e5; m.share.original = false; dirty = true; }
+  if (dirty) { savePost(p); console.log(`[分享] 帖子 ${p.id} 的旧分享链接已改为 7 天后过期、浏览版`); }
+}
 const findShared = (token) => {
   for (const p of posts.values()) {
     if (isLocked(p) || p.type !== 'record') continue;
     for (const m of p.media) {
-      if (m.share && m.share.token === token) return { p, m };
+      if (m.share && m.share.token === token && (!m.share.exp || m.share.exp > Date.now())) return { p, m };
     }
   }
   return null;
@@ -590,9 +681,10 @@ app.post('/api/share', needLogin, (req, res) => {
   if (!p || !canEdit(req.user, p) || p.type !== 'record' || isLocked(p)) return res.status(403).json({ error: '这条记录不能分享' });
   const m = p.media.find((x) => x.id === mediaId);
   if (!m) return res.status(404).json({ error: '没有这个媒体' });
-  if (!m.share) m.share = { token: rand(12), by: req.user.id, at: Date.now() };
+  const days = [1, 7, 30, 0].includes(+req.body.days) ? +req.body.days : 7;   // 0 = 永久（不推荐）
+  m.share = { token: rand(16), by: req.user.id, at: Date.now(), exp: days ? Date.now() + days * 864e5 : null, original: !!req.body.original };
   savePost(p);
-  res.json({ url: '/s/' + m.share.token });
+  res.json({ url: '/s/' + m.share.token, exp: m.share.exp, original: m.share.original });
 });
 app.delete('/api/share', needLogin, (req, res) => {
   const { postId, mediaId } = req.body || {};
@@ -604,8 +696,9 @@ app.delete('/api/share', needLogin, (req, res) => {
 });
 // 免登录公开页：展示被分享的单个媒体（只有标题+日期+作者名，不含正文/评论）
 app.get('/s/:token', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const hit = findShared(req.params.token);
-  if (!hit) return res.status(404).type('html').send('<!doctype html><meta charset=utf-8><title>链接无效</title><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#faf5ee;color:#666"><div style="text-align:center"><h2>链接已失效</h2><p>这张照片可能已被删除，或分享链接有误。</p></div></body>');
+  if (!hit) return res.status(404).type('html').send('<!doctype html><meta charset=utf-8><title>链接无效</title><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#faf5ee;color:#666"><div style="text-align:center"><h2>链接已失效</h2><p>这张照片可能已被删除、分享已过期或被撤销。</p></div></body>');
   const { p, m } = hit;
   const t = escHtml(p.title || (p.body || '').split('\n')[0] || '一张照片');
   const d = (() => { const [y, mm, dd] = p.date.split('-').map(Number); return `${y}年${mm}月${dd}日`; })();
@@ -615,21 +708,28 @@ app.get('/s/:token', (req, res) => {
   if (m.kind === 'image') mediaTag = `<img src="${fileUrl}" alt="${t}" style="max-width:100%;max-height:72vh;border-radius:14px;box-shadow:0 8px 30px #0003">`;
   else if (m.kind === 'video') mediaTag = `<video controls playsinline ${m.poster ? `poster="/s/${m.share.token}/poster"` : ''} src="${fileUrl}" style="max-width:100%;max-height:72vh;border-radius:14px;background:#000"></video>`;
   else if (m.kind === 'audio') mediaTag = `<audio controls src="${fileUrl}" style="width:100%;margin-top:20px"></audio>`;
-  res.type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${t}</title><style>*{box-sizing:border-box}body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#faf5ee;margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:24px 16px}.wrap{max-width:920px;width:100%;text-align:center}.title{font-size:22px;font-weight:700;color:#2a2520;margin:0 0 6px}.meta{color:#999;font-size:14px;margin-bottom:20px}.note{color:#bbb;font-size:12px;margin-top:24px}</style></head><body><div class="wrap"><h1 class="title">${t}</h1><div class="meta">${d} · ${escHtml(author)} 分享自「${escHtml(settings.title)}」</div>${mediaTag}<div class="note">这是家人分享的单张照片/视频，更多内容请登录成长册查看。</div></div></body></html>`);
+  const expNote = m.share.exp ? `链接有效期至 ${new Date(m.share.exp).toLocaleDateString('zh-CN')}。` : '';
+  res.type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${t}</title><style>*{box-sizing:border-box}body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#faf5ee;margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:24px 16px}.wrap{max-width:920px;width:100%;text-align:center}.title{font-size:22px;font-weight:700;color:#2a2520;margin:0 0 6px}.meta{color:#999;font-size:14px;margin-bottom:20px}.note{color:#bbb;font-size:12px;margin-top:24px}</style></head><body><div class="wrap"><h1 class="title">${t}</h1><div class="meta">${d} · ${escHtml(author)} 分享自「${escHtml(settings.title)}」</div>${mediaTag}<div class="note">这是家人分享的单张照片/视频，更多内容请登录成长册查看。${expNote}</div></div></body></html>`);
 });
-// 免登录媒体文件流（支持 Range）
+// 免登录媒体文件流（支持 Range）。默认浏览版（无 EXIF）；original=true 才给原文件。
 app.get('/s/:token/file', (req, res) => {
   const hit = findShared(req.params.token);
   if (!hit) return res.status(404).end();
-  const f = path.join(postDir(hit.p.id), 'files', hit.m.file);
-  res.setHeader('Cache-Control', 'public, max-age=2592000');
-  res.sendFile(f, (err) => { if (err && !res.headersSent) res.status(404).end(); });
+  const { p, m } = hit;
+  let file = m.file;
+  if (!m.share.original) {
+    if (m.kind === 'image' && m.view) file = m.view;
+    else if (m.kind === 'video' && m.web && m.status === 'ready') file = m.web;
+    else if (m.kind === 'audio' && m.web && m.status === 'ready') file = m.web;
+  }
+  res.setHeader('Cache-Control', 'private, no-cache');   // 撤销/过期后不让共享缓存继续发
+  res.sendFile(path.join(postDir(p.id), 'files', file), (err) => { if (err && !res.headersSent) res.status(404).end(); });
 });
 // 免登录视频海报
 app.get('/s/:token/poster', (req, res) => {
   const hit = findShared(req.params.token);
   if (!hit || !hit.m.poster) return res.status(404).end();
-  res.setHeader('Cache-Control', 'public, max-age=2592000');
+  res.setHeader('Cache-Control', 'private, no-cache');
   res.sendFile(path.join(postDir(hit.p.id), 'files', hit.m.poster), (err) => { if (err && !res.headersSent) res.status(404).end(); });
 });
 app.post('/api/posts/:id/comments', needLogin, (req, res) => {
@@ -1052,6 +1152,100 @@ app.post('/api/ai/review', needWrite, aiGuard, async (req, res) => {
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
+/* ---------- 自动加密备份 ----------
+   设了 BACKUP_DIR + BACKUP_PASSWORD 才启用：每天把整个 data 打成 zip，
+   用 AES-256-GCM（scrypt 派生密钥）加密成 growth-album-YYYYMMDD-HHmmss.zip.enc 存到 BACKUP_DIR，
+   只保留最近 BACKUP_KEEP 份（默认 7）。BACKUP_DIR 请挂到另一块盘 / 同步到 OpenList 等异地，
+   和 data 放在同一块盘上不算备份。解密：BACKUP_PASSWORD=xxx node scripts/decrypt-backup.js 文件.zip.enc
+   得到的 zip 解压后就是完整的 data 目录。GCM 认证标签保证文件被改动/损坏时解密会直接失败。 */
+const BACKUP_DIR = process.env.BACKUP_DIR ? path.resolve(process.env.BACKUP_DIR) : '';
+const BACKUP_PASSWORD = process.env.BACKUP_PASSWORD || '';
+const BACKUP_KEEP = Math.max(1, +process.env.BACKUP_KEEP || 7);
+const backupState = { running: false, lastAt: null, lastError: '' };
+const backupConfigured = () => !!(BACKUP_DIR && BACKUP_PASSWORD);
+function listBackups() {
+  if (!BACKUP_DIR) return [];
+  try {
+    return fs.readdirSync(BACKUP_DIR).filter((n) => /^growth-album-\d{8}-\d{6}\.zip\.enc$/.test(n))
+      .map((n) => { const st = fs.statSync(path.join(BACKUP_DIR, n)); return { name: n, size: st.size, at: st.mtimeMs }; })
+      .sort((a, b) => b.at - a.at);
+  } catch { return []; }
+}
+function walkFiles(dir, base, out) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name), rel = path.join(base, e.name);
+    if (BACKUP_DIR && (f === BACKUP_DIR || f.startsWith(BACKUP_DIR + path.sep))) continue;
+    if (e.isDirectory()) walkFiles(f, rel, out);
+    else if (e.isFile() && !e.name.endsWith('.tmp')) out.push({ f, rel });
+  }
+  return out;
+}
+async function runBackup() {
+  if (!backupConfigured()) throw new Error('未配置备份：请设置 BACKUP_DIR 和 BACKUP_PASSWORD 环境变量');
+  if (backupState.running) throw new Error('备份正在进行中');
+  backupState.running = true; backupState.lastError = '';
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 8) + '-' + new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+  const tmpZip = path.join(BACKUP_DIR, `.tmp-${process.pid}.zip`);
+  const partFile = path.join(BACKUP_DIR, `.tmp-${process.pid}.enc`);
+  const finalFile = path.join(BACKUP_DIR, `growth-album-${stamp}.zip.enc`);
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const files = walkFiles(DATA, '', []);
+    await new Promise((resolve, reject) => {
+      const zip = new ZipArchive({ zlib: { level: 1 } });
+      const out = fs.createWriteStream(tmpZip);
+      zip.on('error', reject); out.on('error', reject); out.on('close', resolve);
+      zip.pipe(out);
+      zip.append(JSON.stringify({ app: 'growth-album', version: 1, createdAt: new Date().toISOString(), files: files.length }, null, 2), { name: 'backup-info.json' });
+      for (const { f, rel } of files) zip.file(f, { name: rel.split(path.sep).join('/'), store: true });
+      zip.finalize();
+    });
+    const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
+    const key = crypto.scryptSync(BACKUP_PASSWORD, salt, 32);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const header = JSON.stringify({ magic: 'growth-album-backup', version: 1, kdf: 'scrypt', salt: salt.toString('base64'), iv: iv.toString('base64'), createdAt: new Date().toISOString() }) + '\n';
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(partFile);
+      out.on('error', reject);
+      out.write(header);
+      const inp = fs.createReadStream(tmpZip);
+      inp.on('error', reject); cipher.on('error', reject);
+      cipher.on('data', (c) => out.write(c));
+      cipher.on('end', () => { out.end(cipher.getAuthTag(), resolve); });
+      inp.pipe(cipher);
+    });
+    fs.renameSync(partFile, finalFile);
+    backupState.lastAt = Date.now();
+    for (const b of listBackups().slice(BACKUP_KEEP)) fsp.rm(path.join(BACKUP_DIR, b.name), { force: true }).catch(() => {});
+    console.log(`[备份] 完成：${path.basename(finalFile)}（${files.length} 个文件）`);
+    return { file: path.basename(finalFile), files: files.length };
+  } catch (e) {
+    backupState.lastError = e.message;
+    console.error('[备份] 失败：' + e.message);
+    throw e;
+  } finally {
+    backupState.running = false;
+    fsp.rm(tmpZip, { force: true }).catch(() => {});
+    fsp.rm(partFile, { force: true }).catch(() => {});
+  }
+}
+function backupDue() {
+  if (!backupConfigured() || backupState.running) return;
+  const last = listBackups()[0];
+  if (!last || Date.now() - last.at > 24 * 3600e3) runBackup().catch(() => {});
+}
+if (backupConfigured()) { setTimeout(backupDue, 30e3).unref(); setInterval(backupDue, 3600e3).unref(); }
+app.get('/api/backup', needAdmin, (req, res) => {
+  const list = listBackups();
+  res.json({ configured: backupConfigured(), running: backupState.running, keep: BACKUP_KEEP, lastError: backupState.lastError, last: list[0] || null, count: list.length });
+});
+app.post('/api/backup', needAdmin, (req, res) => {
+  if (!backupConfigured()) return res.status(400).json({ error: '未配置备份：请在 docker-compose 里设置 BACKUP_DIR 和 BACKUP_PASSWORD（见 README）' });
+  if (backupState.running) return res.status(409).json({ error: '备份正在进行中' });
+  runBackup().catch(() => {});
+  res.status(202).json({ ok: true, running: true });
+});
+
 /* 存储用量 */
 function dirSize(d) {
   let n = 0;
@@ -1064,7 +1258,7 @@ function dirSize(d) {
 app.get('/api/stats', needAdmin, (req, res) => {
   let videos = 0, images = 0;
   for (const p of posts.values()) for (const m of p.media) m.kind === 'video' ? videos++ : images++;
-  res.json({ posts: posts.size, images, videos, bytes: dirSize(DATA), pending: queue.length + (working ? 1 : 0) });
+  res.json({ posts: posts.size, images, videos, bytes: dirSize(DATA), pending: queue.length + (working ? 1 : 0), corruptPosts, trash: trashEntries().length });
 });
 
 app.use((req, res) => res.status(404).json({ error: '没有这个页面' }));

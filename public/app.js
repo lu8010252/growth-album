@@ -210,11 +210,35 @@ window.addEventListener('popstate', () => { if (!$('#lb').hidden && !(history.st
 $('#lb .x').onclick = closeLB;
 $('#lb .p').onclick = () => { LB.i = (LB.i - 1 + LB.urls.length) % LB.urls.length; showLB(); };
 $('#lb .n').onclick = () => { LB.i = (LB.i + 1) % LB.urls.length; showLB(); };
-$('#lb .sh').onclick = async () => {
-  if (!LB.postId || !LB.mediaIds[LB.i]) return;
-  try { const r = await api('/api/share', { json: { postId: LB.postId, mediaId: LB.mediaIds[LB.i] } }); const full = location.origin + r.url; try { await navigator.clipboard.writeText(full); } catch {} toast('分享链接已复制：' + full); }
-  catch (e) { toast(e.message); }
-};
+/* 分享弹窗：默认 7 天过期 + 浏览版（去掉 EXIF 定位）；原文件要明确选。每次生成新链接，旧的立即失效。 */
+function shareDialog(postId, mediaId, existing, onDone) {
+  const d = document.createElement('dialog');
+  const expTxt = existing ? (existing.exp ? `当前链接有效期至 ${new Date(existing.exp).toLocaleDateString('zh-CN')}，${existing.original ? '发的是原文件' : '发的是浏览版'}。` : '当前链接是永久的。') : '还没有分享链接。';
+  d.innerHTML = `<div class="dlg"><h3>🔗 分享这一张</h3>
+    <p class="note">${expTxt}生成新链接后，旧链接立即失效。任何人拿到链接都能看，不用登录。</p>
+    <label class="field"><span>有效期</span><select id="shd"><option value="7" selected>7 天</option><option value="1">1 天</option><option value="30">30 天</option><option value="0">永久（不推荐）</option></select></label>
+    <label class="field"><span>发什么版本</span><select id="sho"><option value="" selected>浏览版（清晰够看，已去掉拍摄地点等 EXIF 信息）</option><option value="1">原文件（含拍摄地点、时间等 EXIF 信息，慎选）</option></select></label>
+    <p class="err" hidden></p>
+    <div class="row sp"><span class="row"><button type="button" class="btn ghost" data-x>取消</button>${existing ? '<button type="button" class="btn danger" id="shrev">撤销分享</button>' : ''}</span><button type="button" class="btn" id="shgo">生成并复制链接</button></div></div>`;
+  document.body.appendChild(d); d.showModal(); dlgNav(d, true);
+  d.addEventListener('close', () => d.remove());
+  $('[data-x]', d).onclick = () => d.close();
+  const fail = (m) => { const e = $('.err', d); e.textContent = m; e.hidden = false; };
+  if ($('#shrev', d)) $('#shrev', d).onclick = async () => {
+    try { await api('/api/share', { method: 'DELETE', json: { postId, mediaId } }); toast('分享已撤销，旧链接失效'); d.close(); if (onDone) onDone(); }
+    catch (e) { fail(e.message); }
+  };
+  $('#shgo', d).onclick = async () => {
+    try {
+      const r = await api('/api/share', { json: { postId, mediaId, days: +$('#shd', d).value, original: !!$('#sho', d).value } });
+      const full = location.origin + r.url;
+      try { await navigator.clipboard.writeText(full); } catch {}
+      toast('分享链接已复制' + (r.exp ? `（有效期至 ${new Date(r.exp).toLocaleDateString('zh-CN')}）` : '（永久）') + '：' + full);
+      d.close(); if (onDone) onDone();
+    } catch (e) { fail(e.message); }
+  };
+}
+$('#lb .sh').onclick = () => { if (LB.postId && LB.mediaIds[LB.i]) shareDialog(LB.postId, LB.mediaIds[LB.i], null); };
 $('#lb').addEventListener('click', (e) => { if (e.target.id === 'lb') closeLB(); });
 document.addEventListener('keydown', (e) => { if ($('#lb').hidden) return; if (e.key === 'Escape') closeLB(); if (e.key === 'ArrowLeft') $('#lb .p').click(); if (e.key === 'ArrowRight') $('#lb .n').click(); });
 // 缩放：双指捏合、双击放大/还原、放大后单指拖动、电脑滚轮；未放大时左右滑动切换
@@ -291,7 +315,7 @@ function viewLogin(setup) {
   <form class="panel" id="lf">
     ${setup ? '<label class="field"><span>你的名字（显示给家人看）</span><input name="name" type="text" placeholder="爸爸" required></label>' : ''}
     <label class="field"><span>用户名</span><input name="username" type="text" autocomplete="username" autocapitalize="none" required></label>
-    <label class="field"><span>密码${setup ? '（至少 6 位）' : ''}</span><input name="password" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required></label>
+    <label class="field"><span>密码${setup ? '（管理员至少 12 位）' : ''}</span><input name="password" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required></label>
     <p class="err" hidden></p><button class="btn" style="width:100%">${setup ? '创建并进入' : '登录'}</button></form></div>`;
   $('#lf').onsubmit = async (e) => {
     e.preventDefault(); const err = $('.err'); err.hidden = true;
@@ -463,18 +487,18 @@ function viewLocked(p) {
   $('#view').innerHTML = `<div class="panel post"><div class="meta"><a href="javascript:history.back()">‹ 返回</a></div><div class="lockbox"><div class="big">🔒</div><h2>一封时间胶囊</h2>
     <p>${esc(p.authorName)} 写给${ks ? esc(ks) : '未来'}</p><p class="when">${p.unlockDate} 开启${p.unlockMode === 'age' && p.unlockAge ? `（满 ${p.unlockAge} 岁那天）` : ''}</p>
     <p class="note">${n > 0 ? `还有 ${n} 天。` : ''}到那一天之前，谁也看不到里面写了什么。</p>${p.canDelete ? '<button class="btn danger sm" id="del">删除这封信</button>' : ''}</div></div>`;
-  if ($('#del')) $('#del').onclick = async () => { if (confirmBox('确定删除这封还没开启的信？删了就找不回来了。')) { await api('/api/posts/' + p.id, { method: 'DELETE' }); toast('已删除'); location.hash = '#/capsule'; } };
+  if ($('#del')) $('#del').onclick = async () => { if (confirmBox('确定删除这封还没开启的信？会先进回收站，30 天内可在「我的」里恢复。')) { await api('/api/posts/' + p.id, { method: 'DELETE' }); toast('已移到回收站，30 天内可恢复'); location.hash = '#/capsule'; } };
 }
 async function viewPost(id, keepY) {
   const [p, people] = await Promise.all([api('/api/posts/' + id), api('/api/people').catch(() => [])]);
   if (p.locked) return viewLocked(p);
   const imgs = p.media.filter((m) => m.kind === 'image');
   const canShare = p.canEdit && p.type === 'record';
-  const shareLink = (mid) => canShare ? ` <a class="lk" data-sh="${mid}" style="cursor:pointer">分享</a>` : '';
+  const shareLink = (m) => canShare ? ` <a class="lk" data-sh="${m.id}" style="cursor:pointer">${m.share ? '已分享 · 管理' : '分享'}</a>` : '';
   const media = p.media.map((m) => {
-    if (m.kind === 'image') return `<figure><img loading="lazy" src="${m.view || m.url}" data-i="${imgs.indexOf(m)}" alt=""><figcaption><a href="${m.url}" download="${esc(m.name)}">下载原图 · ${sizeText(m.size)}</a>${shareLink(m.id)}</figcaption></figure>`;
-    if (m.kind === 'audio') return `<figure class="aud"><audio controls preload="none" src="${m.web || m.url}"></audio><figcaption>🎙 ${esc(m.name)} · ${m.status === 'processing' ? '⏳ 正在转成通用格式，先播放原文件 · ' : ''}<a href="${m.url}" download="${esc(m.name)}">下载原音频 · ${sizeText(m.size)}</a>${shareLink(m.id)}</figcaption></figure>`;
-    return `<figure><video controls playsinline preload="metadata" ${m.poster ? `poster="${m.poster}"` : ''} src="${m.web || m.url}"></video><figcaption>${m.status === 'processing' ? '⏳ 正在生成手机兼容版本，先播放原片 · ' : ''}<a href="${m.url}" download="${esc(m.name)}">下载原视频 · ${sizeText(m.size)}</a>${shareLink(m.id)}</figcaption></figure>`;
+    if (m.kind === 'image') return `<figure><img loading="lazy" src="${m.view || m.url}" data-i="${imgs.indexOf(m)}" alt=""><figcaption><a href="${m.url}" download="${esc(m.name)}">下载原图 · ${sizeText(m.size)}</a>${shareLink(m)}</figcaption></figure>`;
+    if (m.kind === 'audio') return `<figure class="aud"><audio controls preload="none" src="${m.web || m.url}"></audio><figcaption>🎙 ${esc(m.name)} · ${m.status === 'processing' ? '⏳ 正在转成通用格式，先播放原文件 · ' : ''}<a href="${m.url}" download="${esc(m.name)}">下载原音频 · ${sizeText(m.size)}</a>${shareLink(m)}</figcaption></figure>`;
+    return `<figure><video controls playsinline preload="metadata" ${m.poster ? `poster="${m.poster}"` : ''} src="${m.web || m.url}"></video><figcaption>${m.status === 'processing' ? '⏳ 正在生成手机兼容版本，先播放原片 · ' : ''}<a href="${m.url}" download="${esc(m.name)}">下载原视频 · ${sizeText(m.size)}</a>${shareLink(m)}</figcaption></figure>`;
   }).join('');
   const bk = (p.kidIds.length ? p.kidIds.map(kidOf).filter((k) => k && k.birthday) : S.kids.filter((k) => k.birthday));
   const others = people.filter((u) => u.id !== S.me.id);
@@ -494,14 +518,13 @@ async function viewPost(id, keepY) {
   </details></form></div>`;
   $('#view').querySelectorAll('.media img').forEach((i) => (i.onclick = () => openLB({ postId: id, mediaIds: imgs.map((m) => m.id), urls: imgs.map((m) => m.view || m.url) }, +i.dataset.i)));
   // 详情页的「分享」链接（图片/视频/音频）
-  const doShare = async (mid) => {
-    try { const r = await api('/api/share', { json: { postId: id, mediaId: mid } }); const full = location.origin + r.url; try { await navigator.clipboard.writeText(full); } catch {} toast('分享链接已复制：' + full); }
-    catch (e) { toast(e.message); }
-  };
-  $('#view').querySelectorAll('[data-sh]').forEach((a) => (a.onclick = () => doShare(a.dataset.sh)));
+  $('#view').querySelectorAll('[data-sh]').forEach((a) => (a.onclick = () => {
+    const m = p.media.find((x) => x.id === a.dataset.sh);
+    shareDialog(id, a.dataset.sh, m && m.share, () => viewPost(id));
+  }));
   const again = () => viewPost(id).then(() => window.scrollTo(0, window.scrollY));
   $('#like').onclick = async () => { await api(`/api/posts/${id}/like`, { method: 'POST' }); viewPost(id); };
-  if ($('#del')) $('#del').onclick = async () => { if (confirmBox('确定删除这条记录？照片和视频也会一起删除，不能恢复。')) { await api('/api/posts/' + id, { method: 'DELETE' }); toast('已删除'); history.length > 1 ? history.back() : (location.hash = '#/'); } };
+  if ($('#del')) $('#del').onclick = async () => { if (confirmBox('确定删除这条记录？会先进回收站，30 天内可在「我的」里恢复，分享链接会立即失效。')) { await api('/api/posts/' + id, { method: 'DELETE' }); toast('已移到回收站，30 天内可恢复'); history.length > 1 ? history.back() : (location.hash = '#/'); } };
   const f = $('#cf'); let parent = '';
   const syncW = () => { const t = f.elements.wtype.value; $('#wu').hidden = t !== 'user'; $('#wk').hidden = t !== 'future'; };
   f.elements.wtype.onchange = syncW;
@@ -892,13 +915,21 @@ async function viewQa(qs) {
 /* ---------- 我的 / 管理 ---------- */
 async function viewMe() {
   const admin = S.me.role === 'admin';
-  let stats = null, users = [];
-  if (admin) [stats, users] = await Promise.all([api('/api/stats'), api('/api/users')]);
+  let stats = null, users = [], trash = [], backup = null;
+  trash = await api('/api/trash').catch(() => []);
+  if (admin) [stats, users, backup] = await Promise.all([api('/api/stats'), api('/api/users'), api('/api/backup').catch(() => null)]);
   const exportBtns = [`<a class="btn ghost sm" href="/api/export">导出全部</a>`, ...S.kids.map((k) => `<a class="btn ghost sm" href="/api/export?kid=${k.id}">${esc(k.emoji)} ${esc(k.name)} 的成长册</a>`)].join(' ');
   $('#view').innerHTML = `
   <div class="panel"><h3>${esc(S.me.name)}</h3><p class="note">${ROLE_NAME[S.me.role]} · 用户名 ${esc(S.me.username)}</p>
     <div class="row"><button class="btn ghost sm" id="rn">改名字</button><button class="btn ghost sm" id="pw">改密码</button><button class="btn ghost sm" id="lo">退出登录</button></div></div>
   <div class="panel"><h3>📦 导出</h3><p class="note">打包成 zip：里面有原图原视频、每条记录的文字，用浏览器打开 index.html 就能离线翻看。长大后转给她们就用这个。</p><div class="row">${exportBtns}</div></div>
+  <div class="panel"><h3>🗑 回收站</h3><p class="note">删除的记录先在这里放 30 天，过期自动彻底删除。</p>
+    ${trash.length ? trash.map((e) => `<div class="item"><div><b>${esc(e.title || '(无标题)')}</b><small>${e.date || ''} · ${e.media} 个文件 · ${esc(e.deletedByName)} 删除 · ${new Date(e.purgeAt).toLocaleDateString('zh-CN')} 彻底删除</small></div><div class="row"><button class="btn ghost sm" data-tr="${esc(e.name)}">恢复</button><button class="btn danger sm" data-td="${esc(e.name)}">彻底删除</button></div></div>`).join('') : '<p class="note">回收站是空的。</p>'}</div>
+  ${admin && backup ? `<div class="panel"><h3>💾 自动加密备份</h3>
+    <p class="note">${backup.configured
+      ? `已启用：每天自动加密备份整个数据目录，保留最近 ${backup.keep} 份。${backup.last ? `最近一次：${new Date(backup.last.at).toLocaleString('zh-CN')}（${sizeText(backup.last.size)}），共 ${backup.count} 份。` : '还没有备份，启动后约 30 秒会自动做第一份。'}${backup.running ? '⏳ 正在备份…' : ''}${backup.lastError ? '<br>⚠️ 上次失败：' + esc(backup.lastError) : ''}`
+      : '未启用。在 docker-compose 里设置 BACKUP_DIR（备份存到哪，请挂另一块盘或同步到 OpenList 等异地）和 BACKUP_PASSWORD（加密密码，自己记好，忘了就解不开），重启后每天自动加密备份。'}</p>
+    ${backup.configured ? '<div class="row"><button class="btn ghost sm" id="bkgo">立即备份一次</button></div>' : ''}</div>` : ''}
   ${S.ai && ['admin', 'member'].includes(S.me.role) ? '<div class="panel"><h3>✨ 成长回顾</h3><p class="note">让 AI 把选定孩子、某段时间的成长记录整理成一篇回顾，只用「成长记录」，不会用到任何日记。</p><div class="row"><button class="btn ghost sm" id="rv">生成成长回顾</button></div></div>' : ''}
   <div class="panel"><h3>🖼 导出照片和视频</h3><p class="note">自己勾选想要的照片和视频，导出成 zip 交给设计师。文件是上传时的<b>原文件</b>，文件名按日期命名，例如 <code>2025-06-01_六一儿童节_01.jpg</code>，按文件名排序就是时间顺序；zip 里另附一份「素材清单.csv」（文件名、类型、日期、年龄、标题）。只包含「成长记录」里的照片和视频，不含日记、时间胶囊和语音。视频是原片，可能比较大，下载要等一会儿。</p><div class="row"><button class="btn ghost sm" id="px">选择并导出</button></div></div>
   ${IN_APP ? '<div class="panel"><h3>📱 手机 App</h3><p class="note">当前连接的是这台服务器。想换成别的地址：</p><button class="btn ghost sm" id="sw">切换服务器</button></div>' : ''}
@@ -914,7 +945,7 @@ async function viewMe() {
   <div class="panel"><div class="row sp"><h3 style="margin:0">✨ AI 助手</h3><button class="btn ghost sm" id="aic">设置</button></div>
     <p class="note" style="margin-top:8px">${S.ai ? '已启用：发布页有「AI 帮我写」「识别是谁」（需先给孩子传参考照），时间线有「成长回顾」。' : '未启用。填入 OpenAI 兼容的接口地址（API 中转站，或 Hermes Agent 的 API Server）即可。'}<br>成长回顾只用「成长记录」，不会用到任何日记；「帮我写」只发送你主动点击时输入框里的文字。</p></div>
   <div class="panel"><h3>⚙️ 站点</h3><div class="row sp"><span>名称：${esc(S.title)}</span><button class="btn ghost sm" id="st">修改</button></div>
-    <p class="note" style="margin-top:10px">已存 ${stats.posts} 条记录 · ${stats.images} 张照片 · ${stats.videos} 个视频 · 占用 ${sizeText(stats.bytes)}${stats.pending ? ' · ⏳ 视频处理中 ' + stats.pending : ''}</p></div>` : ''}`;
+    <p class="note" style="margin-top:10px">已存 ${stats.posts} 条记录 · ${stats.images} 张照片 · ${stats.videos} 个视频 · 占用 ${sizeText(stats.bytes)}${stats.pending ? ' · ⏳ 视频处理中 ' + stats.pending : ''}${stats.corruptPosts && stats.corruptPosts.length ? '<br>⚠️ 有 ' + stats.corruptPosts.length + ' 条记录的数据文件损坏被跳过（文件还在服务器上），请从备份恢复或检查磁盘。' : ''}</p></div>` : ''}`;
   const refresh = () => boot().then(viewMe);
   // 导出照片：专门的选图界面。多种选法可以叠加：时间段「加入/去掉」、按年、按月整批、按住拖动连选（Shift+点击连选一段）、全选/清空/反选
   $('#px').onclick = () => {
@@ -1007,9 +1038,12 @@ async function viewMe() {
     load();
   };
   $('#rn').onclick = () => formDialog('改名字', [{ name: 'name', label: '名字', value: S.me.name }], async (v) => { await api('/api/me', { method: 'PUT', json: v }); await refresh(); });
-  $('#pw').onclick = () => formDialog('改密码', [{ name: 'old', label: '旧密码', type: 'password' }, { name: 'pw', label: '新密码（至少 6 位）', type: 'password' }], async (v) => { await api('/api/me/password', { json: v }); toast('密码已修改'); });
+  $('#pw').onclick = () => formDialog('改密码', [{ name: 'old', label: '旧密码', type: 'password' }, { name: 'pw', label: `新密码（至少 ${S.me.role === 'admin' ? 12 : 6} 位）`, type: 'password' }], async (v) => { await api('/api/me/password', { json: v }); toast('密码已修改'); });
   if ($('#sw')) $('#sw').onclick = () => { location.href = 'https://localhost/index.html?reset=1'; };
   if ($('#rv')) $('#rv').onclick = () => openReview('');
+  $('#view').querySelectorAll('[data-tr]').forEach((b) => (b.onclick = async () => { try { await api('/api/trash/' + encodeURIComponent(b.dataset.tr) + '/restore', { method: 'POST' }); toast('已恢复'); await refresh(); } catch (e) { toast(e.message); } }));
+  $('#view').querySelectorAll('[data-td]').forEach((b) => (b.onclick = async () => { if (confirmBox('彻底删除这一条？照片和视频一起删，这次真的找不回来了。')) { await api('/api/trash/' + encodeURIComponent(b.dataset.td), { method: 'DELETE' }); toast('已彻底删除'); await refresh(); } }));
+  if ($('#bkgo')) $('#bkgo').onclick = async () => { try { await api('/api/backup', { method: 'POST' }); toast('备份已开始，稍后刷新本页看结果'); } catch (e) { toast(e.message); } };
   $('#lo').onclick = async () => { await api('/api/logout', { method: 'POST' }); S.me = null; location.hash = '#/login'; route(); };
   if (!admin) return;
   const kf = (k = {}) => [{ name: 'name', label: '名字', value: k.name }, { name: 'birthday', label: '生日（用来显示几岁几个月）', type: 'date', value: k.birthday }, { name: 'emoji', label: '头像表情（一个 emoji）', value: k.emoji || '🌸' }];
@@ -1025,7 +1059,7 @@ async function viewMe() {
   const kidOpts = [['', '（不关联）'], ...S.kids.map((k) => [k.id, k.name])];
   const roleOpts = Object.entries(ROLE_NAME);
   const uf = (u, isNew) => [{ name: 'name', label: '显示名字（如：奶奶）', value: u.name }, ...(isNew ? [{ name: 'username', label: '登录用户名' }] : []),
-    { name: 'password', label: isNew ? '初始密码（至少 6 位）' : '重置密码（不改就留空）', type: 'password' },
+    { name: 'password', label: isNew ? '初始密码（至少 6 位，管理员至少 12 位）' : '重置密码（不改就留空，管理员至少 12 位）', type: 'password' },
     { name: 'role', label: '角色', type: 'select', options: roleOpts, value: u.role || 'member' }, { name: 'kidId', label: '这是哪个孩子的账号（仅「孩子」角色需要）', type: 'select', options: kidOpts, value: u.kidId || '' }];
   $('#au').onclick = () => formDialog('添加家人账号', uf({}, true), async (v) => { await api('/api/users', { json: v }); await refresh(); });
   $('#view').querySelectorAll('[data-eu]').forEach((b) => (b.onclick = () => formDialog('编辑账号', uf(users.find((u) => u.id === b.dataset.eu), false), async (v) => { await api('/api/users/' + b.dataset.eu, { method: 'PUT', json: v }); await refresh(); })));

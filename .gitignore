@@ -3,3 +3,5 @@ data/
 *.tmp
 mobile/node_modules/
 mobile/android/
+__pycache__/
+*.pyc
