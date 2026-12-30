@@ -96,7 +96,7 @@ services:
 
 ## 备份与恢复（强烈建议开启）
 
-所有数据都在 `./data`，但**只靠手动复制很容易忘**。设置两个环境变量即可开启自动加密备份（仓库的 `docker-compose.yml` 里有注释好的例子）：
+所有数据都在 `./data`，但**只靠手动复制很容易忘**。设置两个环境变量即可开启自动加密备份（在 compose 的 `environment` 里加 `BACKUP_DIR=/backup`、`BACKUP_PASSWORD=你的密码` 两行，`volumes` 里再挂一行异地目录到 `/backup`）。已有自己的备份方案（比如把整个 data 目录纳入 docker-backup 之类的工具）就不用开这个：
 
 - `BACKUP_DIR`：备份存到哪（容器内路径，通过 volumes 挂出去）。**请挂另一块盘，或同步到 OpenList / 网盘等异地**——和 data 在同一块盘上，盘坏了一起没。
 - `BACKUP_PASSWORD`：加密密码。备份是 AES-256-GCM 加密的 `growth-album-日期时间.zip.enc`，里面含 AI 密钥等全部数据，**密码忘了就解不开**，请记在密码管理器里。

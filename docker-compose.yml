@@ -8,27 +8,14 @@ services:
     environment:
       - MAX_UPLOAD_MB=2048
       - TZ=Asia/Shanghai
-      # 自动加密备份（强烈建议开启）：备份目录 + 加密密码，设好后每天自动备份、保留最近 7 份。
-      # BACKUP_DIR 必须是容器里的路径，并通过下面 volumes 挂到另一块盘 / 同步到 OpenList 等异地，
-      # 和 data 在同一块盘上不算备份。密码忘了备份就解不开，自己记好。
-      # - BACKUP_DIR=/backup
-      # - BACKUP_PASSWORD=换成一串长密码
-      # - BACKUP_KEEP=7
-      # 只有在反向代理（1Panel/OpenResty/Nginx）后面、且 8010 不对公网直开时才打开下一行，
-      # 否则任何人都能伪造 IP 绕过登录限速。直连 http://服务器IP:8010 的不要开。
-      # - TRUST_PROXY=1
-      # ntfy 提醒（可选）：每天 9 点后推送生日 / 胶囊开启 / 那年今日，只推成长记录标题，不推日记
-      # - NTFY_URL=https://ntfy.example.com/growth-album
-      # - NTFY_TOKEN=需要鉴权时填
-      # - NTFY_HOUR=9
-      # - SITE_URL=https://album.example.com
+      # 可选：反代部署（1Panel/OpenResty/Nginx）且 8010 不对公网直开时，加一行 - TRUST_PROXY=1
+      # 可选：ntfy 提醒加一行 - NTFY_URL=https://你的ntfy服务器/主题名
+      # 可选：内置自动加密备份见 README「备份与恢复」；已有自己的备份方案（如 docker-backup）不用开
     extra_hosts:
       - "host.docker.internal:host-gateway"   # 容器内访问宿主机上的 AI 服务时用 http://host.docker.internal:端口
     volumes:
       # 所有照片、视频、文字都在这个文件夹，备份它就等于备份全部
       - ./data:/app/data
-      # 开启自动备份时取消下一行注释，并把路径换成你的异地备份目录
-      # - /path/to/backup:/backup
 
   # 自建人脸识别服务（约占 1GB 内存，会和成长册一起启动；不想用就删掉下面整段 growth-album-face）
   # 然后在成长册「我的 → AI 助手 → 设置」的「自建人脸识别接口地址」填 http://growth-album-face:8000/identify
