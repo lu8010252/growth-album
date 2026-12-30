@@ -17,6 +17,11 @@ services:
       # 只有在反向代理（1Panel/OpenResty/Nginx）后面、且 8010 不对公网直开时才打开下一行，
       # 否则任何人都能伪造 IP 绕过登录限速。直连 http://服务器IP:8010 的不要开。
       # - TRUST_PROXY=1
+      # ntfy 提醒（可选）：每天 9 点后推送生日 / 胶囊开启 / 那年今日，只推成长记录标题，不推日记
+      # - NTFY_URL=https://ntfy.example.com/growth-album
+      # - NTFY_TOKEN=需要鉴权时填
+      # - NTFY_HOUR=9
+      # - SITE_URL=https://album.example.com
     extra_hosts:
       - "host.docker.internal:host-gateway"   # 容器内访问宿主机上的 AI 服务时用 http://host.docker.internal:端口
     volumes:

@@ -75,6 +75,27 @@ const saveSettings = () => writeJSON(F_SET, settings);
 const saveGrowth = () => writeJSON(F_GROWTH, growth);
 const saveQa = () => writeJSON(F_QA, qaRecs);
 
+/* 数据格式版本：data/meta.json 记录当前 data 是哪个版本写的。
+   以后改数据结构时在这里加迁移步骤（MIGRATIONS[旧版本] = (dataDir) => {...}），
+   启动时按顺序跑到当前版本再写回 meta.json。
+   用旧程序打开新版本的数据（降级）直接拒绝启动，避免旧代码把新字段写没。 */
+const DATA_VERSION = 1;
+const MIGRATIONS = { /* 例：1: () => { ...把 v1 数据改成 v2... } */ };
+const F_META = path.join(DATA, 'meta.json');
+let meta = readJSON(F_META, null);
+if (meta && +meta.version > DATA_VERSION) {
+  throw new Error(`数据是新版本（v${meta.version}）写的，当前程序只支持 v${DATA_VERSION}，拒绝启动以免写坏数据。请升级程序，或用旧备份恢复。`);
+}
+if (!meta) { meta = { version: DATA_VERSION, createdAt: new Date().toISOString() }; writeJSON(F_META, meta); }
+while (+meta.version < DATA_VERSION) {
+  const step = MIGRATIONS[+meta.version];
+  if (!step) throw new Error(`缺少数据迁移步骤 v${meta.version} -> v${+meta.version + 1}，拒绝启动`);
+  step(DATA);
+  meta.version = +meta.version + 1;
+  writeJSON(F_META, meta);
+  console.log(`[迁移] 数据已升级到 v${meta.version}`);
+}
+
 const KID_COLORS = ['#f2705f', '#4aa8a0', '#e5a23a', '#7c8cf0', '#c46fc0', '#6bb26b'];
 const ROLES = ['admin', 'member', 'viewer', 'child'];
 const IMG_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.avif', '.bmp']);
@@ -201,11 +222,25 @@ function ff(args, timeout = 120e3) {
   });
 }
 const exists = (f) => fs.existsSync(f) && fs.statSync(f).size > 0;
-async function makeImageVariants(dir, file, base) {
-  const src = path.join(dir, file), out = {};
+function run(cmd, args, timeout = 120e3) {
+  return new Promise((resolve) => execFile(cmd, args, { timeout }, (err) => resolve(!err)));
+}
+async function imageVariantsFrom(dir, src, base, out) {
   const t = `t_${base}.jpg`, v = `v_${base}.jpg`;
-  if (await ff(['-i', src, '-vf', "scale='min(600,iw)':-2", '-frames:v', '1', '-q:v', '5', path.join(dir, t)]) && exists(path.join(dir, t))) out.thumb = t;
-  if (await ff(['-i', src, '-vf', "scale='min(1800,iw)':-2", '-frames:v', '1', '-q:v', '3', path.join(dir, v)]) && exists(path.join(dir, v))) out.view = v;
+  if (!out.thumb && await ff(['-i', src, '-vf', "scale='min(600,iw)':-2", '-frames:v', '1', '-q:v', '5', path.join(dir, t)]) && exists(path.join(dir, t))) out.thumb = t;
+  if (!out.view && await ff(['-i', src, '-vf', "scale='min(1800,iw)':-2", '-frames:v', '1', '-q:v', '3', path.join(dir, v)]) && exists(path.join(dir, v))) out.view = v;
+  return out;
+}
+async function makeImageVariants(dir, file, base) {
+  const out = await imageVariantsFrom(dir, path.join(dir, file), base, {});
+  // HEIC/HEIF：ffmpeg 常解不了（没缩略图、浏览器也显示不了），用 libheif 的 heif-convert 转一张 jpg 再生成
+  if ((!out.thumb || !out.view) && /\.(heic|heif)$/i.test(file)) {
+    const tmp = path.join(dir, `c_${base}.jpg`);
+    if (await run('heif-convert', ['-q', '90', path.join(dir, file), tmp]) && exists(tmp)) {
+      await imageVariantsFrom(dir, tmp, base, out);
+    }
+    fsp.rm(tmp, { force: true }).catch(() => {});
+  }
   return out;
 }
 async function makePoster(dir, file, base) {
@@ -243,14 +278,57 @@ function fixName(n) {
   const s = Buffer.from(n, 'latin1').toString('utf8');
   return s.includes('�') ? n : s;
 }
-async function processUpload(post, f) {
+function fileHash(f) {
+  return new Promise((resolve) => {
+    const h = crypto.createHash('sha256'), inp = fs.createReadStream(f);
+    inp.on('data', (c) => h.update(c));
+    inp.on('end', () => resolve(h.digest('hex')));
+    inp.on('error', () => resolve(''));
+  });
+}
+async function processUpload(post, f, hash) {
   const dir = path.dirname(f.path), ext = path.extname(f.filename).toLowerCase(), base = path.basename(f.filename, ext);
-  const m = { id: rand(4), file: f.filename, name: fixName(f.originalname).slice(0, 200), kind: kindOf(ext), size: f.size };
+  const m = { id: rand(4), file: f.filename, name: fixName(f.originalname).slice(0, 200), kind: kindOf(ext), size: f.size, hash: hash || await fileHash(f.path) };
   if (m.kind === 'image') Object.assign(m, await makeImageVariants(dir, f.filename, base));
   else if (m.kind === 'audio') { if (!AUD_NATIVE.has(ext)) m.status = 'processing'; }
   else { m.poster = await makePoster(dir, f.filename, base) || undefined; m.status = 'processing'; }
   return m;
 }
+/* 上传去重（按文件内容 hash）：同一条记录里已有的文件重复上传直接跳过（不占双份空间）；
+   其他记录里有相同文件时照常保存（可能是有意再发一条），只计数提醒。
+   旧版本上传的媒体没有 hash，不参与比对（不为去重去扫全盘算 hash）。 */
+async function addUploads(post, files) {
+  const mine = new Set(post.media.map((m) => m.hash).filter(Boolean));
+  const elsewhere = new Set();
+  for (const p of posts.values()) if (p.id !== post.id) for (const m of p.media) if (m.hash) elsewhere.add(m.hash);
+  let dupSkipped = 0, dupElsewhere = 0;
+  for (const file of files || []) {
+    const hash = await fileHash(file.path);
+    if (hash && mine.has(hash)) { dupSkipped++; fsp.rm(file.path, { force: true }).catch(() => {}); continue; }
+    if (hash && elsewhere.has(hash)) dupElsewhere++;
+    const m = await processUpload(post, file, hash);
+    post.media.push(m);
+    if (hash) mine.add(hash);
+    if (m.status === 'processing') enqueue(post.id, m.id);
+  }
+  return { dupSkipped, dupElsewhere };
+}
+/* 老照片补缩略图：以前 HEIC 等生成失败的图片，启动后后台逐个补（补不上就算了，不阻塞启动） */
+(async () => {
+  let fixed = 0;
+  for (const p of posts.values()) {
+    let dirty = false;
+    for (const m of p.media) {
+      if (m.kind !== 'image' || (m.thumb && m.view)) continue;
+      const dir = path.join(postDir(p.id), 'files'), base = path.basename(m.file, path.extname(m.file));
+      if (!fs.existsSync(path.join(dir, m.file))) continue;
+      const out = await makeImageVariants(dir, m.file, base);
+      if ((out.thumb && !m.thumb) || (out.view && !m.view)) { Object.assign(m, out); dirty = true; fixed++; }
+    }
+    if (dirty && posts.get(p.id) === p) savePost(p);
+  }
+  if (fixed) console.log(`[缩略图] 已为 ${fixed} 张老照片补上缩略图/浏览图`);
+})().catch((e) => console.error('[缩略图] 补图失败：' + e.message));
 
 /* ---------- 上传 ---------- */
 const upload = multer({
@@ -362,7 +440,15 @@ function refRoutes(base, find, out, save) {
       for (const f of files) {
         if (k.refs.length >= MAX_REFS) break;
         const id = rand(4), o = path.join(dir, id + '.jpg');
-        if (await ff(['-i', f.path, '-vf', "scale='min(512,iw)':-2", '-frames:v', '1', '-q:v', '4', o]) && exists(o)) k.refs.push({ id }); else bad++;
+        let okRef = await ff(['-i', f.path, '-vf', "scale='min(512,iw)':-2", '-frames:v', '1', '-q:v', '4', o]) && exists(o);
+        if (!okRef && /\.(heic|heif)$/i.test(f.path)) {   // HEIC 参考照：先转 jpg
+          const tmp = o + '.src.jpg';
+          if (await run('heif-convert', ['-q', '90', f.path, tmp]) && exists(tmp)) {
+            okRef = await ff(['-i', tmp, '-vf', "scale='min(512,iw)':-2", '-frames:v', '1', '-q:v', '4', o]) && exists(o);
+          }
+          fsp.rm(tmp, { force: true }).catch(() => {});
+        }
+        if (okRef) k.refs.push({ id }); else bad++;
       }
       save(); res.json({ ...out(k), bad });
     } catch (e) { console.error(e); res.status(500).json({ error: '保存失败：' + e.message }); }
@@ -563,10 +649,9 @@ app.post('/api/posts', needWrite, (req, res, next) => { req.pid = Date.now().toS
     }
     const now = new Date().toISOString();
     const post = { id: req.pid, ...f, ...cap, ai: ['1', 'true', true, 1].includes(req.body.ai), authorId: req.user.id, media: [], comments: [], likes: [], createdAt: now, updatedAt: now };
-    for (const file of req.files || []) post.media.push(await processUpload(post, file));
+    const dup = await addUploads(post, req.files || []);
     posts.set(post.id, post); savePost(post);
-    post.media.filter((m) => m.status === 'processing').forEach((m) => enqueue(post.id, m.id));
-    res.json(toClient(post, req.user));
+    res.json({ ...toClient(post, req.user), ...dup });
   } catch (e) { console.error(e); await cleanup(); res.status(500).json({ error: '保存失败：' + e.message }); }
 });
 app.put('/api/posts/:id', needLogin, async (req, res) => {
@@ -587,11 +672,8 @@ app.post('/api/posts/:id/media', needLogin, (req, res, next) => {
   req.pid = p.id; req.post = p; next();
 }, wrapUpload(false), async (req, res) => {
   try {
-    for (const file of req.files || []) {
-      const m = await processUpload(req.post, file); req.post.media.push(m);
-      if (m.status === 'processing') enqueue(req.post.id, m.id);
-    }
-    req.post.updatedAt = new Date().toISOString(); savePost(req.post); res.json(toClient(req.post, req.user));
+    const dup = await addUploads(req.post, req.files || []);
+    req.post.updatedAt = new Date().toISOString(); savePost(req.post); res.json({ ...toClient(req.post, req.user), ...dup });
   } catch (e) { console.error(e); res.status(500).json({ error: '保存失败：' + e.message }); }
 });
 /* 删除先进回收站（data/trash/），30 天内可恢复，过期自动彻底删除。
@@ -1152,6 +1234,81 @@ app.post('/api/ai/review', needWrite, aiGuard, async (req, res) => {
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
+/* ---------- ntfy 提醒（可选） ----------
+   设 NTFY_URL=https://你的ntfy服务器/主题名 后，每天 NTFY_HOUR 点（默认 9 点）检查一次并推送：
+   今天谁生日、今天开启的时间胶囊、那年今日（往年同一天的成长记录）。
+   只推成长记录的标题，不推日记（私密）和未开启的胶囊内容。
+   需要鉴权的 ntfy 再设 NTFY_TOKEN；SITE_URL 设了会附在推送里方便点开。 */
+const NTFY_URL = (process.env.NTFY_URL || '').replace(/\/+$/, '');
+const NTFY_TOKEN = process.env.NTFY_TOKEN || '';
+const NTFY_HOUR = Math.min(23, Math.max(0, +process.env.NTFY_HOUR || 9));
+const SITE_URL = (process.env.SITE_URL || '').replace(/\/+$/, '');
+const F_NOTIFY = path.join(DATA, 'notify.json');
+let notifyState = readJSON(F_NOTIFY, { sent: {} });
+const notifyConfigured = () => /^https?:\/\//.test(NTFY_URL);
+async function sendNtfy(title, message, tags) {
+  const u = new URL(NTFY_URL);
+  const topic = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+  if (!topic) throw new Error('NTFY_URL 要带主题名，如 https://ntfy.example.com/growth-album');
+  const r = await fetch(u.origin, {
+    method: 'POST', signal: AbortSignal.timeout(15e3),
+    headers: { 'Content-Type': 'application/json', ...(NTFY_TOKEN ? { Authorization: 'Bearer ' + NTFY_TOKEN } : {}) },
+    body: JSON.stringify({ topic, title, message, tags: tags || [], ...(SITE_URL ? { click: SITE_URL } : {}) }),
+  });
+  if (!r.ok) throw new Error('ntfy 返回 ' + r.status);
+}
+function collectReminders(today) {
+  const md = today.slice(5), items = [];
+  for (const k of kids) {
+    if (k.birthday && k.birthday.slice(5) === md) {
+      const age = +today.slice(0, 4) - +k.birthday.slice(0, 4);
+      items.push({ key: 'birthday:' + k.id, line: `🎂 今天是${k.name}${age > 0 ? ` ${age} 岁` : ''}生日` });
+    }
+  }
+  for (const p of posts.values()) {
+    if (p.type === 'capsule' && p.unlockDate === today) items.push({ key: 'capsule:' + p.id, line: `✉️ 时间胶囊今天开启：${p.title || '一封写给未来的信'}` });
+  }
+  const old = [...posts.values()]
+    .filter((p) => p.type === 'record' && p.date.slice(5) === md && p.date < today)
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+  for (const p of old.slice(0, 5)) {
+    const ago = +today.slice(0, 4) - +p.date.slice(0, 4);
+    items.push({ key: 'onthisday:' + p.id, line: `📅 ${ago} 年前的今天：${p.title || (p.body || '').split('\n')[0] || '一条成长记录'}` });
+  }
+  if (old.length > 5) items.push({ key: 'onthisday:more', line: `……还有 ${old.length - 5} 条那年今日，进站里看` });
+  return items;
+}
+async function checkNotify(force) {
+  if (!notifyConfigured()) return { configured: false, sent: 0 };
+  const today = localDay();
+  if (!force && new Date().getHours() < NTFY_HOUR) return { configured: true, sent: 0, waiting: true };
+  const fresh = collectReminders(today).filter((i) => notifyState.sent[i.key] !== today);
+  if (!fresh.length) return { configured: true, sent: 0 };
+  await sendNtfy(settings.title + ' · 今日提醒', fresh.map((i) => i.line).join('\n'), ['tada']);
+  for (const i of fresh) notifyState.sent[i.key] = today;
+  for (const k of Object.keys(notifyState.sent)) if (notifyState.sent[k] < today) delete notifyState.sent[k];   // 只留今天的，防重复即可
+  writeJSON(F_NOTIFY, notifyState);
+  console.log(`[提醒] 已推送 ${fresh.length} 条`);
+  return { configured: true, sent: fresh.length };
+}
+if (notifyConfigured()) {
+  setTimeout(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 60e3).unref();
+  setInterval(() => checkNotify().catch((e) => console.error('[提醒] ' + e.message)), 3600e3).unref();
+}
+app.get('/api/notify', needAdmin, (req, res) => {
+  let host = ''; try { host = new URL(NTFY_URL).host; } catch {}
+  res.json({ configured: notifyConfigured(), host, hour: NTFY_HOUR, today: collectReminders(localDay()).length });
+});
+app.post('/api/notify/test', needAdmin, async (req, res) => {
+  if (!notifyConfigured()) return res.status(400).json({ error: '未配置提醒：请在 docker-compose 里设置 NTFY_URL（见 README）' });
+  try { await sendNtfy(settings.title + ' · 测试', '提醒通道通了 🎉 以后生日、胶囊开启、那年今日会推到这里。', ['white_check_mark']); res.json({ ok: true }); }
+  catch (e) { res.status(502).json({ error: '推送失败：' + e.message }); }
+});
+app.post('/api/notify/run', needAdmin, async (req, res) => {
+  try { res.json(await checkNotify(true)); }
+  catch (e) { res.status(502).json({ error: '推送失败：' + e.message }); }
+});
+
 /* ---------- 自动加密备份 ----------
    设了 BACKUP_DIR + BACKUP_PASSWORD 才启用：每天把整个 data 打成 zip，
    用 AES-256-GCM（scrypt 派生密钥）加密成 growth-album-YYYYMMDD-HHmmss.zip.enc 存到 BACKUP_DIR，
@@ -1258,7 +1415,7 @@ function dirSize(d) {
 app.get('/api/stats', needAdmin, (req, res) => {
   let videos = 0, images = 0;
   for (const p of posts.values()) for (const m of p.media) m.kind === 'video' ? videos++ : images++;
-  res.json({ posts: posts.size, images, videos, bytes: dirSize(DATA), pending: queue.length + (working ? 1 : 0), corruptPosts, trash: trashEntries().length });
+  res.json({ posts: posts.size, images, videos, bytes: dirSize(DATA), pending: queue.length + (working ? 1 : 0), corruptPosts, trash: trashEntries().length, dataVersion: DATA_VERSION });
 });
 
 app.use((req, res) => res.status(404).json({ error: '没有这个页面' }));

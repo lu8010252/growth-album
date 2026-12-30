@@ -755,7 +755,8 @@ async function viewCompose(id, qs) {
         res = await api('/api/posts/' + id, { method: 'PUT', json: { ...v, kidIds, memberIds, removeMedia: [...removed] } });
         if (files.length) { const fd = new FormData(); files.forEach((f) => fd.append('files', f)); res = await xhrSend(`/api/posts/${id}/media`, 'POST', fd, prog); }
       }
-      toast(cap && !post ? '已封存 ✉️' : '已保存'); location.hash = cap && !post ? '#/capsule' : '#/post/' + res.id;
+      const dupNote = [res.dupSkipped ? `${res.dupSkipped} 个文件和这条里已有的一模一样，已跳过` : '', res.dupElsewhere ? `${res.dupElsewhere} 个文件在其他记录里也有` : ''].filter(Boolean).join('；');
+      toast((cap && !post ? '已封存 ✉️' : '已保存') + (dupNote ? '（' + dupNote + '）' : '')); location.hash = cap && !post ? '#/capsule' : '#/post/' + res.id;
     } catch (x) { err.textContent = x.message; err.hidden = false; $('#ok').disabled = false; bar.hidden = true; $('#st').textContent = ''; }
   };
 }
@@ -915,9 +916,9 @@ async function viewQa(qs) {
 /* ---------- 我的 / 管理 ---------- */
 async function viewMe() {
   const admin = S.me.role === 'admin';
-  let stats = null, users = [], trash = [], backup = null;
+  let stats = null, users = [], trash = [], backup = null, notify = null;
   trash = await api('/api/trash').catch(() => []);
-  if (admin) [stats, users, backup] = await Promise.all([api('/api/stats'), api('/api/users'), api('/api/backup').catch(() => null)]);
+  if (admin) [stats, users, backup, notify] = await Promise.all([api('/api/stats'), api('/api/users'), api('/api/backup').catch(() => null), api('/api/notify').catch(() => null)]);
   const exportBtns = [`<a class="btn ghost sm" href="/api/export">导出全部</a>`, ...S.kids.map((k) => `<a class="btn ghost sm" href="/api/export?kid=${k.id}">${esc(k.emoji)} ${esc(k.name)} 的成长册</a>`)].join(' ');
   $('#view').innerHTML = `
   <div class="panel"><h3>${esc(S.me.name)}</h3><p class="note">${ROLE_NAME[S.me.role]} · 用户名 ${esc(S.me.username)}</p>
@@ -930,6 +931,11 @@ async function viewMe() {
       ? `已启用：每天自动加密备份整个数据目录，保留最近 ${backup.keep} 份。${backup.last ? `最近一次：${new Date(backup.last.at).toLocaleString('zh-CN')}（${sizeText(backup.last.size)}），共 ${backup.count} 份。` : '还没有备份，启动后约 30 秒会自动做第一份。'}${backup.running ? '⏳ 正在备份…' : ''}${backup.lastError ? '<br>⚠️ 上次失败：' + esc(backup.lastError) : ''}`
       : '未启用。在 docker-compose 里设置 BACKUP_DIR（备份存到哪，请挂另一块盘或同步到 OpenList 等异地）和 BACKUP_PASSWORD（加密密码，自己记好，忘了就解不开），重启后每天自动加密备份。'}</p>
     ${backup.configured ? '<div class="row"><button class="btn ghost sm" id="bkgo">立即备份一次</button></div>' : ''}</div>` : ''}
+  ${admin && notify ? `<div class="panel"><h3>🔔 ntfy 提醒</h3>
+    <p class="note">${notify.configured
+      ? `已启用：每天 ${notify.hour} 点后检查一次，生日、时间胶囊开启、那年今日会推到 ${esc(notify.host)}。今天有 ${notify.today} 条提醒。只推成长记录的标题，不推日记。`
+      : '未启用。在 docker-compose 里设置 NTFY_URL（如 https://你的ntfy服务器/growth-album），重启后每天推送生日、胶囊开启和那年今日。'}</p>
+    ${notify.configured ? '<div class="row"><button class="btn ghost sm" id="ntgo">发一条测试推送</button></div>' : ''}</div>` : ''}
   ${S.ai && ['admin', 'member'].includes(S.me.role) ? '<div class="panel"><h3>✨ 成长回顾</h3><p class="note">让 AI 把选定孩子、某段时间的成长记录整理成一篇回顾，只用「成长记录」，不会用到任何日记。</p><div class="row"><button class="btn ghost sm" id="rv">生成成长回顾</button></div></div>' : ''}
   <div class="panel"><h3>🖼 导出照片和视频</h3><p class="note">自己勾选想要的照片和视频，导出成 zip 交给设计师。文件是上传时的<b>原文件</b>，文件名按日期命名，例如 <code>2025-06-01_六一儿童节_01.jpg</code>，按文件名排序就是时间顺序；zip 里另附一份「素材清单.csv」（文件名、类型、日期、年龄、标题）。只包含「成长记录」里的照片和视频，不含日记、时间胶囊和语音。视频是原片，可能比较大，下载要等一会儿。</p><div class="row"><button class="btn ghost sm" id="px">选择并导出</button></div></div>
   ${IN_APP ? '<div class="panel"><h3>📱 手机 App</h3><p class="note">当前连接的是这台服务器。想换成别的地址：</p><button class="btn ghost sm" id="sw">切换服务器</button></div>' : ''}
@@ -1044,6 +1050,7 @@ async function viewMe() {
   $('#view').querySelectorAll('[data-tr]').forEach((b) => (b.onclick = async () => { try { await api('/api/trash/' + encodeURIComponent(b.dataset.tr) + '/restore', { method: 'POST' }); toast('已恢复'); await refresh(); } catch (e) { toast(e.message); } }));
   $('#view').querySelectorAll('[data-td]').forEach((b) => (b.onclick = async () => { if (confirmBox('彻底删除这一条？照片和视频一起删，这次真的找不回来了。')) { await api('/api/trash/' + encodeURIComponent(b.dataset.td), { method: 'DELETE' }); toast('已彻底删除'); await refresh(); } }));
   if ($('#bkgo')) $('#bkgo').onclick = async () => { try { await api('/api/backup', { method: 'POST' }); toast('备份已开始，稍后刷新本页看结果'); } catch (e) { toast(e.message); } };
+  if ($('#ntgo')) $('#ntgo').onclick = async () => { try { await api('/api/notify/test', { method: 'POST' }); toast('测试推送已发送，去 ntfy 看看'); } catch (e) { toast(e.message); } };
   $('#lo').onclick = async () => { await api('/api/logout', { method: 'POST' }); S.me = null; location.hash = '#/login'; route(); };
   if (!admin) return;
   const kf = (k = {}) => [{ name: 'name', label: '名字', value: k.name }, { name: 'birthday', label: '生日（用来显示几岁几个月）', type: 'date', value: k.birthday }, { name: 'emoji', label: '头像表情（一个 emoji）', value: k.emoji || '🌸' }];

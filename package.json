@@ -1,12 +1,19 @@
 {
   "name": "growth-album",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "成长册：家庭成长记录站（文字/照片/视频）",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/smoke.test.js"
+    "test": "node --test \"test/*.test.js\""
   },
-  "keywords": [],
+  "keywords": [
+    "family",
+    "photo-album",
+    "growth-record",
+    "self-hosted",
+    "docker",
+    "ntfy"
+  ],
   "author": "",
   "license": "ISC",
   "dependencies": {
