@@ -1,10 +1,13 @@
 name: Build Docker image
 
-# 推送到 main 后自动构建镜像：ghcr.io/lu8010252/growth-album:latest
+# 推送到 main 后自动构建镜像：ghcr.io/lu8010252/growth-album
+# tag 有三种：latest（最新）、sha-<短提交号>（每次构建都有，出问题可回滚到任意一次）、
+# v*.*.*（打 git tag 时，如 v1.1.0，正式版本）。测试不过不构建。
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*.*.*']
     paths-ignore: ['face-service/**', '.github/workflows/face.yml', 'mobile/**', '.github/workflows/android.yml', '*.md']
 
 permissions:
@@ -12,7 +15,21 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install ffmpeg + libheif (tests generate media)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libheif-examples
+      - run: npm ci
+      - run: npm test
+
   image:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,4 +45,7 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/lu8010252/growth-album:latest
+          tags: |
+            ghcr.io/lu8010252/growth-album:latest
+            ghcr.io/lu8010252/growth-album:sha-${{ github.sha }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/lu8010252/growth-album:{0}', github.ref_name) || '' }}

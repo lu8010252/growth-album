@@ -55,4 +55,5 @@ jobs:
       - name: Merge multi-arch manifest
         run: |
           docker buildx imagetools create -t ${{ env.IMAGE }}:latest \
+            -t ${{ env.IMAGE }}:sha-${{ github.sha }} \
             ${{ env.IMAGE }}:amd64 ${{ env.IMAGE }}:arm64

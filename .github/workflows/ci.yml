@@ -1,0 +1,27 @@
+name: CI
+
+# 每次推送和 PR 都跑测试：冒烟 + 权限回归。测试不过，Docker 镜像也不会构建（docker.yml 里 image 依赖 test）。
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['*.md', 'mobile/**']
+  pull_request:
+    paths-ignore: ['*.md', 'mobile/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install ffmpeg + libheif (tests generate media)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libheif-examples
+      - run: npm ci
+      - run: npm test
